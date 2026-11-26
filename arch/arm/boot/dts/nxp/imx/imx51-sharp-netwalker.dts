@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: GPL-2.0+
+//
+// Sharp PC-Z1 "NetWalker" (i.MX515)
+//
+// Board data taken from Sharp's GPL kernel 2.6.28-15-araneo (mx51_erdos*.c,
+// board "erdos") and from register reads of the running stock kernel.
+// Pad values are the live IOMUXC values left by the stock kernel / RedBoot.
+//
+// First bring-up stage. Deliberately NOT enabled yet:
+//  - NAND: Sharp stripes two chips into one 8K-page device; mainline mxc_nand
+//    can't handle that, and nand-on-flash-bbt would overwrite the stock BBT.
+//  - audio, WLAN (KS7010), touch key (CAP1014), optical pointer (OJ6SH),
+//    battery/charger, cpufreq voltage scaling.
+//  - GPIO1_9 (BAT_AC2 power path) is left exactly as RedBoot set it.
+
+/dts-v1/;
+#include "imx51.dtsi"
+
+/ {
+	model = "Sharp PC-Z1 NetWalker";
+	compatible = "sharp,pc-z1", "fsl,imx51";
+
+	chosen {
+		stdout-path = &uart1;
+	};
+
+	/*
+	 * 512 MiB fitted. RedBoot passes 480 MiB via ATAG_MEM (ARM_ATAG_DTB_COMPAT
+	 * replaces this node with it) and lives in the top MiB itself.
+	 */
+	memory@90000000 {
+		device_type = "memory";
+		reg = <0x90000000 0x1e000000>;
+	};
+
+	ckih1 {
+		clock-frequency = <22579200>;
+	};
+
+	ckih2 {
+		clock-frequency = <24576000>;
+	};
+
+	clk_osc: clk-osc {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <26000000>;
+	};
+
+	/* 26M_OSC_EN: 26 MHz oscillator for USB PHY (and SGTL5000 MCLK) */
+	clk_osc_gate: clk-osc-gate {
+		compatible = "gpio-gate-clock";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_clk26mhz_osc>;
+		clocks = <&clk_osc>;
+		#clock-cells = <0>;
+		enable-gpios = <&gpio3 1 GPIO_ACTIVE_HIGH>;
+	};
+
+	/* USB_CLK_EN_B */
+	clk_usb: clk-usb {
+		compatible = "gpio-gate-clock";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_clk26mhz_usb>;
+		clocks = <&clk_osc_gate>;
+		#clock-cells = <0>;
+		enable-gpios = <&gpio2 1 GPIO_ACTIVE_LOW>;
+	};
+
+	/*
+	 * SYS_ON_OFF_CTL power latch on the UART3_TXD pad. RedBoot drives it
+	 * high; driving it low switches the machine off.
+	 */
+	gpio-poweroff {
+		compatible = "gpio-poweroff";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_poweroff>;
+		gpios = <&gpio1 23 GPIO_ACTIVE_LOW>;
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_gpio_keys>;
+
+		key-power {
+			label = "Power Button";
+			gpios = <&gpio2 21 GPIO_ACTIVE_HIGH>;
+			linux,code = <KEY_POWER>;
+			wakeup-source;
+		};
+
+		switch-lid {
+			label = "Lid";
+			gpios = <&gpio4 12 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			wakeup-source;
+		};
+
+		/* OJ6SH pointer click buttons, until an OJ6SH driver exists */
+		button-left {
+			label = "Left Click";
+			gpios = <&gpio2 22 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_LEFT>;
+		};
+
+		button-right {
+			label = "Right Click";
+			gpios = <&gpio2 23 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_RIGHT>;
+		};
+	};
+
+	/* USB2514 hub reset, modelled as the host1 vbus like on Babbage */
+	reg_hub_reset: regulator-hub-reset {
+		compatible = "regulator-fixed";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_usbhubreset>;
+		regulator-name = "hub_reset";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&gpio1 7 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	/* LCD: 3V3 first, 180 ms, then 5V (stock mx51_erdos_io_init) */
+	reg_lcd_3v3: regulator-lcd-3v3 {
+		compatible = "regulator-fixed";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_lcd_power>;
+		regulator-name = "lcd-3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpio4 9 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <180000>;
+	};
+
+	reg_lcd_5v: regulator-lcd-5v {
+		compatible = "regulator-fixed";
+		regulator-name = "lcd-5v";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&gpio4 10 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&reg_lcd_3v3>;
+	};
+
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_pwm1>;
+		pwms = <&pwm1 0 3333333 0>;		/* ~300 Hz like stock */
+		brightness-levels = <0 100>;
+		num-interpolated-steps = <100>;
+		default-brightness-level = <100>;
+	};
+
+	display0: disp0 {
+		compatible = "fsl,imx-parallel-display";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		interface-pix-fmt = "lvds666";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_ipu_disp1>;
+
+		port@0 {
+			reg = <0>;
+
+			display0_in: endpoint {
+				remote-endpoint = <&ipu_di0_disp1>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+
+			display0_out: endpoint {
+				remote-endpoint = <&panel_in>;
+			};
+		};
+	};
+
+	/* 1024x600 behind an on-board RGB->LVDS serializer; model unknown */
+	panel {
+		compatible = "panel-dpi";
+		power-supply = <&reg_lcd_5v>;
+		enable-gpios = <&gpio3 3 GPIO_ACTIVE_HIGH>;	/* LVDS PWR DWN */
+		backlight = <&backlight>;
+
+		panel-timing {
+			clock-frequency = <33250000>;
+			hactive = <1024>;
+			vactive = <600>;
+			hfront-porch = <20>;
+			hback-porch = <20>;
+			hsync-len = <8>;
+			vfront-porch = <2>;
+			vback-porch = <2>;
+			vsync-len = <4>;
+			hsync-active = <0>;
+			vsync-active = <0>;
+			de-active = <1>;
+			pixelclk-active = <0>;
+		};
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&display0_out>;
+			};
+		};
+	};
+
+	/* ISP1504 ULPI PHY on host1 */
+	usbphy1: usbphy1 {
+		compatible = "usb-nop-xceiv";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_usbh1phy>;
+		clocks = <&clk_usb>;
+		clock-names = "main_clk";
+		reset-gpios = <&gpio2 5 GPIO_ACTIVE_LOW>;
+		vcc-supply = <&vusb_reg>;
+		#phy-cells = <0>;
+	};
+};
+
+&ecspi1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_ecspi1>;
+	/*
+	 * CS0 MC13892 (active high), CS1 SPI NOR, CS2 OJ6SH pointer.
+	 * Stock uses native SS lines and re-muxes SS0 to GPIO while CS1/CS2
+	 * are active; GPIO chip selects for all three do the same job.
+	 */
+	cs-gpios = <&gpio4 24 GPIO_ACTIVE_HIGH>,
+		   <&gpio4 25 GPIO_ACTIVE_LOW>,
+		   <&gpio3 0 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	pmic: pmic@0 {
+		compatible = "fsl,mc13892";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_pmic>;
+		spi-max-frequency = <1000000>;		/* stock value */
+		spi-cs-high;
+		reg = <0>;
+		interrupt-parent = <&gpio1>;
+		interrupts = <8 IRQ_TYPE_LEVEL_HIGH>;
+		fsl,mc13xxx-uses-adc;
+		fsl,mc13xxx-uses-rtc;
+
+		/*
+		 * No voltage constraints anywhere: the regulator core then never
+		 * changes a voltage, the rails keep what RedBoot set. Rails that
+		 * stock marks always_on/boot_on stay on; boot with
+		 * regulator_ignore_unused so nothing else is switched off.
+		 */
+		regulators {
+			sw1_reg: sw1 {
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			sw2_reg: sw2 {
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			sw3_reg: sw3 {
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			sw4_reg: sw4 {
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			viohi_reg: viohi {
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			vpll_reg: vpll {
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			vdig_reg: vdig {
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			vusb_reg: vusb {
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			vusb2_reg: vusb2 {
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			vvideo_reg: vvideo {
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			vsd_reg: vsd {
+			};
+
+			vaudio_reg: vaudio {
+			};
+
+			vcam_reg: vcam {
+			};
+
+			vgen1_reg: vgen1 {
+			};
+
+			vgen2_reg: vgen2 {
+			};
+
+			vgen3_reg: vgen3 {
+			};
+		};
+	};
+
+	/*
+	 * Holds RedBoot. Disabled for now: spi-nor clears the block protection
+	 * bits at probe unless CONFIG_MTD_SPI_NOR_SWP_KEEP=y, and RedBoot must
+	 * never be written. Enable only with SWP_KEEP.
+	 */
+	flash@1 {
+		compatible = "jedec,spi-nor";		/* SST25VF016B, 2 MiB */
+		reg = <1>;
+		spi-max-frequency = <12500000>;
+		status = "disabled";
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "RedBoot";
+				reg = <0x0 0x80000>;
+				read-only;
+			};
+
+			partition@80000 {
+				label = "fis";
+				reg = <0x80000 0x10000>;
+				read-only;
+			};
+
+			partition@90000 {
+				label = "info";
+				reg = <0x90000 0x170000>;
+				read-only;
+			};
+		};
+	};
+};
+
+&esdhc1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_esdhc1>;
+	cd-gpios = <&gpio1 0 GPIO_ACTIVE_HIGH>;	/* 1 = card present */
+	bus-width = <4>;
+	max-frequency = <25000000>;
+	no-1-8-v;
+	status = "okay";
+};
+
+&ipu_di0_disp1 {
+	remote-endpoint = <&display0_in>;
+};
+
+&pwm1 {
+	status = "okay";
+};
+
+&uart1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_uart1>;
+	status = "okay";
+};
+
+/* Internal keyboard: Sharp MCU as USB HID on the OTG port (internal PHY) */
+&usbotg {
+	dr_mode = "host";
+	disable-over-current;
+	phy_type = "utmi_wide";
+	status = "okay";
+};
+
+&usbphy0 {
+	vcc-supply = <&vusb_reg>;
+};
+
+&usbh1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_usbh1>;
+	vbus-supply = <&reg_hub_reset>;
+	fsl,usbphy = <&usbphy1>;
+	phy_type = "ulpi";
+	disable-over-current;
+	status = "okay";
+};
+
+&iomuxc {
+	pinctrl_clk26mhz_osc: clk26mhzoscgrp {
+		fsl,pins = <
+			MX51_PAD_DI1_PIN12__GPIO3_1		0x85
+		>;
+	};
+
+	pinctrl_clk26mhz_usb: clk26mhzusbgrp {
+		fsl,pins = <
+			MX51_PAD_EIM_D17__GPIO2_1		0x85
+		>;
+	};
+
+	pinctrl_ecspi1: ecspi1grp {
+		fsl,pins = <
+			MX51_PAD_CSPI1_MISO__ECSPI1_MISO	0x185
+			MX51_PAD_CSPI1_MOSI__ECSPI1_MOSI	0x185
+			MX51_PAD_CSPI1_SCLK__ECSPI1_SCLK	0x185
+			MX51_PAD_CSPI1_SS0__GPIO4_24		0x185	/* CS0 */
+			MX51_PAD_CSPI1_SS1__GPIO4_25		0x185	/* CS1 */
+			MX51_PAD_DI1_PIN11__GPIO3_0		0x1c5	/* CS2 */
+		>;
+	};
+
+	pinctrl_esdhc1: esdhc1grp {
+		fsl,pins = <
+			MX51_PAD_SD1_CMD__SD1_CMD		0x40000004
+			MX51_PAD_SD1_CLK__SD1_CLK		0x94
+			MX51_PAD_SD1_DATA0__SD1_DATA0		0x4
+			MX51_PAD_SD1_DATA1__SD1_DATA1		0x4
+			MX51_PAD_SD1_DATA2__SD1_DATA2		0x4
+			MX51_PAD_SD1_DATA3__SD1_DATA3		0x4
+			MX51_PAD_GPIO1_0__GPIO1_0		0x120	/* CD */
+		>;
+	};
+
+	pinctrl_gpio_keys: gpiokeysgrp {
+		fsl,pins = <
+			MX51_PAD_EIM_A27__GPIO2_21		0x100	/* power */
+			MX51_PAD_CSI2_D19__GPIO4_12		0x100	/* lid */
+			MX51_PAD_EIM_EB2__GPIO2_22		0x100	/* left click */
+			MX51_PAD_EIM_EB3__GPIO2_23		0x100	/* right click */
+		>;
+	};
+
+	pinctrl_ipu_disp1: ipudisp1grp {
+		fsl,pins = <
+			MX51_PAD_DISP1_DAT0__DISP1_DAT0		0x5
+			MX51_PAD_DISP1_DAT1__DISP1_DAT1		0x5
+			MX51_PAD_DISP1_DAT2__DISP1_DAT2		0x5
+			MX51_PAD_DISP1_DAT3__DISP1_DAT3		0x5
+			MX51_PAD_DISP1_DAT4__DISP1_DAT4		0x5
+			MX51_PAD_DISP1_DAT5__DISP1_DAT5		0x5
+			MX51_PAD_DISP1_DAT6__DISP1_DAT6		0xa5
+			MX51_PAD_DISP1_DAT7__DISP1_DAT7		0xa5
+			MX51_PAD_DISP1_DAT8__DISP1_DAT8		0xa5
+			MX51_PAD_DISP1_DAT9__DISP1_DAT9		0xa5
+			MX51_PAD_DISP1_DAT10__DISP1_DAT10	0xa5
+			MX51_PAD_DISP1_DAT11__DISP1_DAT11	0xa5
+			MX51_PAD_DISP1_DAT12__DISP1_DAT12	0xa5
+			MX51_PAD_DISP1_DAT13__DISP1_DAT13	0xa5
+			MX51_PAD_DISP1_DAT14__DISP1_DAT14	0xa5
+			MX51_PAD_DISP1_DAT15__DISP1_DAT15	0xa5
+			MX51_PAD_DISP1_DAT16__DISP1_DAT16	0xa5
+			MX51_PAD_DISP1_DAT17__DISP1_DAT17	0xa5
+			MX51_PAD_DISP1_DAT18__DISP1_DAT18	0xa5
+			MX51_PAD_DISP1_DAT19__DISP1_DAT19	0xa5
+			MX51_PAD_DISP1_DAT20__DISP1_DAT20	0xa5
+			MX51_PAD_DISP1_DAT21__DISP1_DAT21	0xa5
+			MX51_PAD_DISP1_DAT22__DISP1_DAT22	0xa5
+			MX51_PAD_DISP1_DAT23__DISP1_DAT23	0xa5
+			MX51_PAD_DI1_PIN2__DI1_PIN2		0x85	/* HSYNC */
+			MX51_PAD_DI1_PIN3__DI1_PIN3		0x85	/* VSYNC */
+			MX51_PAD_DI1_D0_CS__GPIO3_3		0x85	/* LVDS PWR DWN */
+		>;
+	};
+
+	pinctrl_lcd_power: lcdpowergrp {
+		fsl,pins = <
+			MX51_PAD_CSI2_D12__GPIO4_9		0x85	/* LCD 3V3 */
+			MX51_PAD_CSI2_D13__GPIO4_10		0x85	/* LCD 5V */
+		>;
+	};
+
+	pinctrl_pmic: pmicgrp {
+		fsl,pins = <
+			MX51_PAD_GPIO1_8__GPIO1_8		0x40000122	/* IRQ */
+		>;
+	};
+
+	pinctrl_poweroff: poweroffgrp {
+		fsl,pins = <
+			MX51_PAD_UART3_TXD__GPIO1_23		0x85
+		>;
+	};
+
+	pinctrl_pwm1: pwm1grp {
+		fsl,pins = <
+			MX51_PAD_GPIO1_2__PWM1_PWMO		0xc
+		>;
+	};
+
+	pinctrl_uart1: uart1grp {
+		fsl,pins = <
+			MX51_PAD_UART1_RXD__UART1_RXD		0x1c5
+			MX51_PAD_UART1_TXD__UART1_TXD		0x1c5
+		>;
+	};
+
+	pinctrl_usbh1: usbh1grp {
+		fsl,pins = <
+			MX51_PAD_USBH1_CLK__USBH1_CLK		0x185
+			MX51_PAD_USBH1_DIR__USBH1_DIR		0x185
+			MX51_PAD_USBH1_STP__USBH1_STP		0x185
+			MX51_PAD_USBH1_NXT__USBH1_NXT		0x185
+			MX51_PAD_USBH1_DATA0__USBH1_DATA0	0x185
+			MX51_PAD_USBH1_DATA1__USBH1_DATA1	0x185
+			MX51_PAD_USBH1_DATA2__USBH1_DATA2	0x185
+			MX51_PAD_USBH1_DATA3__USBH1_DATA3	0x185
+			MX51_PAD_USBH1_DATA4__USBH1_DATA4	0x185
+			MX51_PAD_USBH1_DATA5__USBH1_DATA5	0x185
+			MX51_PAD_USBH1_DATA6__USBH1_DATA6	0x185
+			MX51_PAD_USBH1_DATA7__USBH1_DATA7	0x185
+		>;
+	};
+
+	pinctrl_usbh1phy: usbh1phygrp {
+		fsl,pins = <
+			MX51_PAD_EIM_D21__GPIO2_5		0x85	/* PHY RESETB */
+		>;
+	};
+
+	pinctrl_usbhubreset: usbhubresetgrp {
+		fsl,pins = <
+			MX51_PAD_GPIO1_7__GPIO1_7		0x5
+		>;
+	};
+};
