@@ -546,10 +546,18 @@ static void ks_sdio_interrupt(struct sdio_func *func)
 	u8 status, rsize, byte;
 
 	card = sdio_get_drvdata(func);
+	if (!card || !card->priv)
+		return;
 	priv = card->priv;
 
+	/*
+	 * Chip interrupts are only enabled right before DEVICE_STATE_BOOT;
+	 * anything earlier is spurious (the SDIO core calls a single-function
+	 * handler without checking CCCR pending bits). Don't touch the chip
+	 * while the firmware is being uploaded.
+	 */
 	if (priv->dev_state < DEVICE_STATE_BOOT)
-		goto queue_delayed_work;
+		return;
 
 	ret = ks7010_sdio_readb(priv, INT_PENDING_REG, &status);
 	if (ret) {
@@ -764,8 +772,13 @@ static int ks7010_upload_firmware(struct ks_sdio_card *card)
 	if (ret)
 		goto release_host;
 	if (byte == GCR_A_RUN) {
-		netdev_dbg(priv->net_dev, "MAC firmware running ...\n");
-		ret = -EBUSY;
+		/*
+		 * Still running from an earlier probe (driver rebind or module
+		 * reload without a power cycle of the chip). Sharp's vendor
+		 * driver carries on in this case, so do the same.
+		 */
+		dev_info(&func->dev, "MAC firmware already running\n");
+		ret = 0;
 		goto release_host;
 	}
 
@@ -1007,34 +1020,50 @@ static int ks7010_sdio_probe(struct sdio_func *func,
 
 	ks7010_private_init(priv, card, netdev);
 
+	/*
+	 * The interrupt handler queues rw_dwork on priv->wq, so both must
+	 * exist before the chip interrupts are enabled below. (Sharp's
+	 * vendor driver works around the same race with a NULL check.)
+	 */
+	priv->wq = alloc_workqueue("ks7010_wq", WQ_MEM_RECLAIM | WQ_PERCPU, 1);
+	if (!priv->wq) {
+		netdev_err(priv->net_dev, "create_workqueue failed !!\n");
+		goto err_exit_priv;
+	}
+	INIT_DELAYED_WORK(&priv->rw_dwork, ks7010_rw_function);
+
 	ret = ks7010_upload_firmware(card);
 	if (ret) {
-		netdev_err(priv->net_dev,
-			   "firmware load failed !! ret = %d\n", ret);
-		goto err_free_netdev;
+		dev_err(&func->dev, "firmware load failed !! ret = %d\n", ret);
+		goto err_destroy_wq;
 	}
 
 	ks7010_sdio_init_irqs(func, priv);
 
 	priv->dev_state = DEVICE_STATE_BOOT;
 
-	priv->wq = alloc_workqueue("wq", WQ_MEM_RECLAIM, 1);
-	if (!priv->wq) {
-		netdev_err(priv->net_dev, "create_workqueue failed !!\n");
-		goto err_free_netdev;
-	}
-
-	INIT_DELAYED_WORK(&priv->rw_dwork, ks7010_rw_function);
 	ks7010_card_init(priv);
 
 	ret = register_netdev(priv->net_dev);
 	if (ret)
-		goto err_destroy_wq;
+		goto err_disable_irqs;
 
 	return 0;
 
+ err_disable_irqs:
+	sdio_claim_host(func);
+	sdio_writeb(func, 0, INT_ENABLE_REG, &ret);
+	sdio_writeb(func, 0xff, INT_PENDING_REG, &ret);
+	sdio_release_host(func);
  err_destroy_wq:
+	card->priv = NULL;	/* stop the IRQ handler from touching priv */
+	hostif_exit(priv);	/* SME work queues onto priv->wq */
 	destroy_workqueue(priv->wq);
+ err_exit_priv:
+	card->priv = NULL;
+	ks_wlan_net_stop(netdev);
+	hostif_exit(priv);
+	trx_device_exit(priv);
  err_free_netdev:
 	free_netdev(netdev);
  err_release_irq:
