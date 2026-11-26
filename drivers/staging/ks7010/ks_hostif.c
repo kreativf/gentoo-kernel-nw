@@ -189,7 +189,8 @@ static u8 read_ie(unsigned char *bp, u8 max, u8 *body)
 }
 
 static int
-michael_mic(u8 *key, u8 *data, unsigned int len, u8 priority, u8 *result)
+ks_wlan_michael_mic(u8 *key, u8 *data, unsigned int len, u8 priority,
+		    u8 *result)
 {
 	u8 pad_data[4] = { priority, 0, 0, 0 };
 	struct crypto_shash *tfm = NULL;
@@ -365,8 +366,8 @@ int hostif_data_indication_wpa(struct ks_wlan_private *priv,
 		       sizeof(recv_mic));
 		priv->rx_size = priv->rx_size - sizeof(recv_mic);
 
-		ret = michael_mic(key->rx_mic_key, priv->rxp, priv->rx_size,
-				  0, mic);
+		ret = ks_wlan_michael_mic(key->rx_mic_key, priv->rxp, priv->rx_size,
+					  0, mic);
 		if (ret < 0)
 			return ret;
 		if (memcmp(mic, recv_mic, sizeof(mic)) != 0) {
@@ -1163,9 +1164,9 @@ int hostif_data_request(struct ks_wlan_private *priv, struct sk_buff *skb)
 			if (priv->wpa.pairwise_suite == IW_AUTH_CIPHER_TKIP) {
 				u8 mic[MICHAEL_MIC_LEN];
 
-				ret = michael_mic(priv->wpa.key[0].tx_mic_key,
-						  &pp->data[0], skb_len,
-						  0, mic);
+				ret = ks_wlan_michael_mic(priv->wpa.key[0].tx_mic_key,
+							  &pp->data[0], skb_len,
+							  0, mic);
 				if (ret < 0)
 					goto err_kfree;
 

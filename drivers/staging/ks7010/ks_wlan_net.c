@@ -2647,7 +2647,7 @@ int ks_wlan_net_stop(struct net_device *dev)
 	struct ks_wlan_private *priv = netdev_priv(dev);
 
 	priv->is_device_open = false;
-	del_timer_sync(&update_phyinfo_timer);
+	timer_delete_sync(&update_phyinfo_timer);
 
 	if (netif_running(dev))
 		netif_stop_queue(dev);
