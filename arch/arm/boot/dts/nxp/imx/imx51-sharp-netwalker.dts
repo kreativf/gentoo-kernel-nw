@@ -71,13 +71,6 @@
 	 * SYS_ON_OFF_CTL power latch on the UART3_TXD pad. RedBoot drives it
 	 * high; driving it low switches the machine off.
 	 */
-	gpio-poweroff {
-		compatible = "gpio-poweroff";
-		pinctrl-names = "default";
-		pinctrl-0 = <&pinctrl_poweroff>;
-		gpios = <&gpio1 23 GPIO_ACTIVE_LOW>;
-	};
-
 	gpio-keys {
 		compatible = "gpio-keys";
 		pinctrl-names = "default";
@@ -410,7 +403,24 @@
 	status = "okay";
 };
 
+&gpio1 {
+	/*
+	 * Keep the SYS_ON_OFF_CTL power latch high. Dropping it alone (without
+	 * Sharp's PMIC power-gate sequence) leaves the board unable to power on
+	 * again, so there is no gpio-poweroff yet: switch off from stock.
+	 */
+	power-hold-hog {
+		gpio-hog;
+		gpios = <23 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "sys-on-off-ctl";
+	};
+};
+
 &iomuxc {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_power_hold>;
+
 	pinctrl_clk26mhz_osc: clk26mhzoscgrp {
 		fsl,pins = <
 			MX51_PAD_DI1_PIN12__GPIO3_1		0x85
@@ -500,7 +510,7 @@
 		>;
 	};
 
-	pinctrl_poweroff: poweroffgrp {
+	pinctrl_power_hold: powerholdgrp {
 		fsl,pins = <
 			MX51_PAD_UART3_TXD__GPIO1_23		0x85
 		>;
