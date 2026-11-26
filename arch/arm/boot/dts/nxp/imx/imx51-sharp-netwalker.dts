@@ -367,7 +367,7 @@
 &esdhc1 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_esdhc1>;
-	cd-gpios = <&gpio1 0 GPIO_ACTIVE_HIGH>;	/* 1 = card present */
+	cd-gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;	/* pin reads 0 with a card inserted */
 	bus-width = <4>;
 	max-frequency = <25000000>;
 	no-1-8-v;
