@@ -9,7 +9,7 @@
 // First bring-up stage. Deliberately NOT enabled yet:
 //  - NAND: Sharp stripes two chips into one 8K-page device; mainline mxc_nand
 //    can't handle that, and nand-on-flash-bbt would overwrite the stock BBT.
-//  - audio, WLAN (KS7010), touch key (CAP1014), optical pointer (OJ6SH),
+//  - audio, touch key (CAP1014), optical pointer (OJ6SH),
 //    battery/charger, cpufreq voltage scaling.
 //  - GPIO1_9 (BAT_AC2 power path) is left exactly as RedBoot set it.
 
@@ -103,6 +103,36 @@
 			gpios = <&gpio2 23 GPIO_ACTIVE_LOW>;
 			linux,code = <BTN_RIGHT>;
 		};
+	};
+
+	/*
+	 * WLBT_CLK_EN (NANDF_CS7 = GPIO3_23, active high): gates the clock of
+	 * the KS7010 WLAN chip and of the Bluetooth module. It is a clock
+	 * enable, not a supply: stock switches no regulator for WLAN.
+	 * (mx51_erdos_gpio.c:1043-1049, gpio_wlan_start() :1241-1256)
+	 */
+	clk_wlbt: clk-wlbt {
+		compatible = "gpio-gate-clock";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_wlbt_clk>;
+		#clock-cells = <0>;
+		enable-gpios = <&gpio3 23 GPIO_ACTIVE_HIGH>;
+	};
+
+	/*
+	 * KS7010 power-up as in stock gpio_wlan_start() (QA1+ boards,
+	 * mx51_erdos_gpio.c:1250-1256): WL_RESETN (EIM_OE = GPIO2_24, active
+	 * low) asserted, clock on, 3 ms, reset released. The MMC core waits
+	 * >= 10 ms (power_delay_ms) between clock-on and reset release.
+	 * Power-off (gpio_wlan_stop(), :1279-1289) is reset, then clock off.
+	 */
+	wlan_pwrseq: wlan-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_wlan>;
+		reset-gpios = <&gpio2 24 GPIO_ACTIVE_LOW>;
+		clocks = <&clk_wlbt>;
+		clock-names = "ext_clock";
 	};
 
 	/* USB2514 hub reset, modelled as the host1 vbus like on Babbage */
@@ -367,6 +397,27 @@
 	status = "okay";
 };
 
+&esdhc2 {
+	/*
+	 * KeyStream KS7010 SDIO WLAN (005b:7910), soldered down. Stock
+	 * mmc2_data (mx51_erdos.c:400-410): 4-bit, 150 kHz..17.5 MHz, no card
+	 * detect (presence = WLAN switch), no power switch. No vmmc-supply:
+	 * the OCR then comes from the eSDHC capabilities (3.0/3.3 V), as for
+	 * esdhc1. No keep-power-in-suspend: ks7010 has no PM callbacks, and
+	 * stock also power-cycled the chip across suspend.
+	 */
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_esdhc2>;
+	bus-width = <4>;
+	max-frequency = <17500000>;
+	non-removable;
+	no-1-8-v;
+	no-sd;
+	no-mmc;
+	mmc-pwrseq = <&wlan_pwrseq>;
+	status = "okay";
+};
+
 &ipu_di0_disp1 {
 	remote-endpoint = <&display0_in>;
 };
@@ -417,6 +468,20 @@
 	};
 };
 
+&gpio2 {
+	/*
+	 * WL_WKU (EIM_CS1 = GPIO2_26), host->KS7010 wake line: stock makes it
+	 * an output and never drives it; live value 0 (gpio_wlan_start(),
+	 * mx51_erdos_gpio.c:1247; hwinfo/iomux-gpio-dump.txt GPIO2 DR/GDIR).
+	 */
+	wlan-wku-hog {
+		gpio-hog;
+		gpios = <26 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "wl-wku";
+	};
+};
+
 &iomuxc {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_power_hold>;
@@ -453,6 +518,18 @@
 			MX51_PAD_SD1_DATA2__SD1_DATA2		0x4
 			MX51_PAD_SD1_DATA3__SD1_DATA3		0x4
 			MX51_PAD_GPIO1_0__GPIO1_0		0x120	/* CD */
+		>;
+	};
+
+	pinctrl_esdhc2: esdhc2grp {
+		/* live pad values (kernel-re/iomux-live-all.txt:234-239) */
+		fsl,pins = <
+			MX51_PAD_SD2_CMD__SD2_CMD		0x40002036
+			MX51_PAD_SD2_CLK__SD2_CLK		0x2036
+			MX51_PAD_SD2_DATA0__SD2_DATA0		0x2036
+			MX51_PAD_SD2_DATA1__SD2_DATA1		0x2036
+			MX51_PAD_SD2_DATA2__SD2_DATA2		0x2036
+			MX51_PAD_SD2_DATA3__SD2_DATA3		0x2036
 		>;
 	};
 
@@ -555,6 +632,26 @@
 	pinctrl_usbhubreset: usbhubresetgrp {
 		fsl,pins = <
 			MX51_PAD_GPIO1_7__GPIO1_7		0x5
+		>;
+	};
+
+	/*
+	 * KS7010 control lines, mxc_wlan_pins (mx51_erdos_gpio.c:1016-1050);
+	 * live pad values (kernel-re/iomux-live-all.txt:50-57).
+	 */
+	pinctrl_wlan: wlangrp {
+		fsl,pins = <
+			MX51_PAD_EIM_OE__GPIO2_24		0x85	/* WL_RESETN */
+			MX51_PAD_EIM_CS0__GPIO2_25		0x40000085 /* WL_WKU_REQ, unused */
+			MX51_PAD_EIM_CS1__GPIO2_26		0x85	/* WL_WKU */
+			MX51_PAD_EIM_DTACK__GPIO2_31		0x40000084 /* WL_RESON, unused */
+		>;
+	};
+
+	/* live pad value (kernel-re/iomux-live-all.txt:81) */
+	pinctrl_wlbt_clk: wlbtclkgrp {
+		fsl,pins = <
+			MX51_PAD_NANDF_CS7__GPIO3_23		0x2084	/* WLBT_CLK_EN */
 		>;
 	};
 };
