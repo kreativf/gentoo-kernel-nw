@@ -1156,9 +1156,10 @@ static char *ks_wlan_add_leader_event(const char *rsn_leader, char *end_buf,
 	pbuf = &buffer[0];
 	memset(iwe, 0, sizeof(*iwe));
 	iwe->cmd = IWEVCUSTOM;
-	memcpy(buffer, rsn_leader, sizeof(rsn_leader) - 1);
-	iwe->u.data.length += sizeof(rsn_leader) - 1;
-	pbuf += sizeof(rsn_leader) - 1;
+	/* rsn_leader is a pointer here: sizeof() would be 4, not the length */
+	memcpy(buffer, rsn_leader, strlen(rsn_leader));
+	iwe->u.data.length += strlen(rsn_leader);
+	pbuf += strlen(rsn_leader);
 	pbuf += sprintf(pbuf, "%02x", rsn->id);
 	pbuf += sprintf(pbuf, "%02x", rsn->size);
 	iwe->u.data.length += 4;
