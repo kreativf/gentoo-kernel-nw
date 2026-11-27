@@ -437,6 +437,11 @@
 	no-sd;
 	no-mmc;
 	mmc-pwrseq = <&wlan_pwrseq>;
+	/*
+	 * TEST: no SDMA/ADMA on this host (PIO only). SDIO DMA transfers
+	 * during the KS7010 firmware upload corrupted kernel memory.
+	 */
+	sdhci-caps-mask = <0x0 0x00580000>;
 	status = "okay";
 };
 

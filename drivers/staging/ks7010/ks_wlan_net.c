@@ -2481,9 +2481,11 @@ struct net_device_stats *ks_wlan_get_stats(struct net_device *dev)
 {
 	struct ks_wlan_private *priv = netdev_priv(dev);
 
-	if (priv->dev_state < DEVICE_STATE_READY)
-		return NULL;	/* not finished initialize */
-
+	/*
+	 * Never return NULL: dev_get_stats() dereferences the result, and
+	 * register_netdev() already asks for stats before the firmware is
+	 * ready.
+	 */
 	return &priv->nstats;
 }
 
