@@ -529,8 +529,8 @@
 	 * mmc2_data (mx51_erdos.c:400-410): 4-bit, 150 kHz..17.5 MHz, no card
 	 * detect (presence = WLAN switch), no power switch. No vmmc-supply:
 	 * the OCR then comes from the eSDHC capabilities (3.0/3.3 V), as for
-	 * esdhc1. No keep-power-in-suspend: ks7010 has no PM callbacks, and
-	 * stock also power-cycled the chip across suspend.
+	 * esdhc1. The chip is kept powered across suspend (stock power
+	 * cycled it and re-uploaded the firmware; the staging driver can't).
 	 */
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_esdhc2>;
@@ -541,6 +541,7 @@
 	no-sd;
 	no-mmc;
 	mmc-pwrseq = <&wlan_pwrseq>;
+	keep-power-in-suspend;	/* ks7010 can't reload its firmware on resume */
 	/*
 	 * TEST: no SDMA/ADMA on this host (PIO only). SDIO DMA transfers
 	 * during the KS7010 firmware upload corrupted kernel memory.

@@ -1189,11 +1189,53 @@ static const struct sdio_device_id ks7010_sdio_ids[] = {
 };
 MODULE_DEVICE_TABLE(sdio, ks7010_sdio_ids);
 
+/*
+ * The driver can't reload the firmware on resume, so ask the host to keep
+ * the chip powered across system suspend (needs keep-power-in-suspend on
+ * the host); then the firmware and association simply survive.
+ */
+static int ks7010_sdio_suspend(struct device *dev)
+{
+	struct sdio_func *func = dev_to_sdio_func(dev);
+	struct ks_sdio_card *card = sdio_get_drvdata(func);
+
+	if (!(sdio_get_host_pm_caps(func) & MMC_PM_KEEP_POWER)) {
+		dev_err(dev, "host can't keep the card powered, no suspend\n");
+		return -EOPNOTSUPP;
+	}
+
+	if (card && card->priv) {
+		netif_device_detach(card->priv->net_dev);
+		cancel_delayed_work_sync(&card->priv->rw_dwork);
+	}
+
+	return sdio_set_host_pm_flags(func, MMC_PM_KEEP_POWER);
+}
+
+static int ks7010_sdio_resume(struct device *dev)
+{
+	struct sdio_func *func = dev_to_sdio_func(dev);
+	struct ks_sdio_card *card = sdio_get_drvdata(func);
+
+	if (card && card->priv) {
+		netif_device_attach(card->priv->net_dev);
+		queue_delayed_work(card->priv->wq, &card->priv->rw_dwork, 0);
+	}
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(ks7010_sdio_pm_ops, ks7010_sdio_suspend,
+				ks7010_sdio_resume);
+
 static struct sdio_driver ks7010_sdio_driver = {
 	.name = "ks7010_sdio",
 	.id_table = ks7010_sdio_ids,
 	.probe = ks7010_sdio_probe,
 	.remove = ks7010_sdio_remove,
+	.drv = {
+		.pm = pm_sleep_ptr(&ks7010_sdio_pm_ops),
+	},
 };
 
 module_sdio_driver(ks7010_sdio_driver);
