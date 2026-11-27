@@ -473,6 +473,19 @@ static int mc13xxx_power_off(struct sys_off_data *data)
 	return NOTIFY_DONE;
 }
 
+/*
+ * Final power-off stage. The real work is done in the prepare stage
+ * (SPI); this handler only has to exist, because kernel_can_power_off()
+ * looks at power-off handlers only and would otherwise turn "poweroff"
+ * into "halt" without ever calling the prepare handler.
+ */
+static int mc13xxx_power_off_wait(struct sys_off_data *data)
+{
+	mdelay(1000);
+
+	return NOTIFY_DONE;
+}
+
 int mc13xxx_common_init(struct device *dev)
 {
 	struct mc13xxx_platform_data *pdata = dev_get_platdata(dev);
@@ -567,6 +580,11 @@ int mc13xxx_common_init(struct device *dev)
 				SYS_OFF_MODE_POWER_OFF_PREPARE,
 				SYS_OFF_PRIO_DEFAULT,
 				mc13xxx_power_off, mc13xxx);
+		if (!ret)
+			ret = devm_register_sys_off_handler(dev,
+					SYS_OFF_MODE_POWER_OFF,
+					SYS_OFF_PRIO_DEFAULT,
+					mc13xxx_power_off_wait, NULL);
 		if (ret)
 			dev_warn(dev, "can't register power-off handler: %d\n",
 				 ret);
