@@ -337,6 +337,20 @@
 	};
 };
 
+&cpu {
+	/*
+	 * Only what the cpu_podf divider can make from RedBoot's 800 MHz PLL1
+	 * (the vendor DVFS points are 800 and 160 MHz). No cpu-supply: the
+	 * core voltage (SW1) stays at RedBoot's 1.1 V, so these voltages are
+	 * informational only.
+	 */
+	operating-points = <
+		160000	1100000
+		400000	1100000
+		800000	1100000
+	>;
+};
+
 &ecspi1 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_ecspi1>;
