@@ -344,13 +344,13 @@
 
 &cpu {
 	/*
-	 * Only what the cpu_podf divider can make from RedBoot's 800 MHz PLL1
-	 * (the vendor DVFS points are 800 and 160 MHz). No cpu-supply: the
-	 * core voltage (SW1) stays at RedBoot's 1.1 V, so these voltages are
-	 * informational only.
+	 * Only what the cpu_podf divider can make from RedBoot's 800 MHz PLL1.
+	 * Vendor DVFS points: 800 MHz @ 1.1 V, 160 MHz @ 1.0 V; 400 MHz has no
+	 * vendor point and keeps 1.1 V. SW1 is constrained to 1.0..1.1 V.
 	 */
+	cpu-supply = <&sw1_reg>;
 	operating-points = <
-		160000	1100000
+		160000	1000000
 		400000	1100000
 		800000	1100000
 	>;
@@ -397,7 +397,13 @@
 		 * regulator_ignore_unused so nothing else is switched off.
 		 */
 		regulators {
+			/*
+			 * CPU core. Only the vendor DVFS range: 1.1 V at
+			 * 800 MHz, 1.0 V at 160 MHz (mx51_erdos.c cpu_wp_auto).
+			 */
 			sw1_reg: sw1 {
+				regulator-min-microvolt = <1000000>;
+				regulator-max-microvolt = <1100000>;
 				regulator-boot-on;
 				regulator-always-on;
 			};
