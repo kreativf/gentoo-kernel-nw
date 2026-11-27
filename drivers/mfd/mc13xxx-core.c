@@ -436,26 +436,39 @@ static int mc13xxx_power_off(struct sys_off_data *data)
 {
 	struct mc13xxx *mc13xxx = data->cb_data;
 	struct gpio_descs *gpios = mc13xxx->poweroff_gpios;
-	int i;
+	u32 misc;
+	int i, ret;
+
+	mc13xxx_lock(mc13xxx);
 
 	/*
-	 * Board GPIOs to assert first, in DT order (e.g. power path and power
+	 * Read first: this also resumes the SPI controller, so that after the
+	 * board GPIOs only one short SPI write remains. On the NetWalker the
+	 * supply starts to collapse as soon as the power hold latch drops,
+	 * and the vendor kernel writes the PMIC immediately after it.
+	 */
+	ret = mc13xxx_reg_read(mc13xxx, MC13892_POWERMISC, &misc);
+	if (ret) {
+		mc13xxx_unlock(mc13xxx);
+		dev_err(mc13xxx->dev, "power off: can't read POWERMISC: %d\n",
+			ret);
+		return NOTIFY_DONE;
+	}
+	misc |= MC13892_POWERMISC_PWGT1SPIEN | MC13892_POWERMISC_PWGT2SPIEN;
+
+	/*
+	 * Board GPIOs to assert first, in DT order (power path and power
 	 * hold latch on the Sharp NetWalker, as in its vendor kernel).
 	 */
 	if (gpios)
 		for (i = 0; i < gpios->ndescs; i++)
 			gpiod_direction_output(gpios->desc[i], 1);
 
-	mc13xxx_lock(mc13xxx);
-	mc13xxx_reg_rmw(mc13xxx, MC13892_POWERMISC,
-			MC13892_POWERMISC_PWGT1SPIEN |
-			MC13892_POWERMISC_PWGT2SPIEN,
-			MC13892_POWERMISC_PWGT1SPIEN |
-			MC13892_POWERMISC_PWGT2SPIEN);
+	ret = mc13xxx_reg_write(mc13xxx, MC13892_POWERMISC, misc);
 	mc13xxx_unlock(mc13xxx);
 
 	mdelay(1000);
-	dev_err(mc13xxx->dev, "power off failed\n");
+	dev_err(mc13xxx->dev, "power off failed (%d)\n", ret);
 
 	return NOTIFY_DONE;
 }
