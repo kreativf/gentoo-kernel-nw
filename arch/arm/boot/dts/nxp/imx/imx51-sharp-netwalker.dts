@@ -92,6 +92,21 @@
 	 * SYS_ON_OFF_CTL power latch on the UART3_TXD pad. RedBoot drives it
 	 * high; driving it low switches the machine off.
 	 */
+	/*
+	 * 2-cell Li-ion, TI bq24105 charger (vendor pmic_battery.c): voltages
+	 * on MC13892 ADIN5/ADIN7 behind dividers enabled by REFON, charge
+	 * state on the bq24105 STAT outputs.
+	 */
+	battery: battery {
+		compatible = "sharp,pc-z1-battery";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_battery>;
+		pmic = <&pmic>;
+		refon-gpios = <&gpio3 6 GPIO_ACTIVE_HIGH>;
+		charging-gpios = <&gpio3 28 GPIO_ACTIVE_HIGH>;
+		complete-gpios = <&gpio3 30 GPIO_ACTIVE_HIGH>;
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 		pinctrl-names = "default";
@@ -300,6 +315,7 @@
 		 * power hold latch (GPIO1_23) low, then the PMIC power gates.
 		 * Both lines stay as RedBoot left them until then.
 		 */
+		fsl,mc13892-adc-input-buffer;
 		system-power-controller;
 		poweroff-gpios = <&gpio1 9 GPIO_ACTIVE_LOW>,
 				 <&gpio1 23 GPIO_ACTIVE_LOW>;
@@ -528,6 +544,15 @@
 			MX51_PAD_CSPI1_SS0__GPIO4_24		0x185	/* CS0 */
 			MX51_PAD_CSPI1_SS1__GPIO4_25		0x185	/* CS1 */
 			MX51_PAD_DI1_PIN11__GPIO3_0		0x1c5	/* CS2 */
+		>;
+	};
+
+	pinctrl_battery: batterygrp {
+		/* live pad values (kernel-re/iomux-live-all.txt) */
+		fsl,pins = <
+			MX51_PAD_DISPB2_SER_DIO__GPIO3_6	0x4	/* REFON */
+			MX51_PAD_NANDF_D12__GPIO3_28		0x104	/* STAT1 */
+			MX51_PAD_NANDF_D10__GPIO3_30		0x104	/* STAT2 */
 		>;
 	};
 

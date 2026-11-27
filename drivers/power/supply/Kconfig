@@ -548,6 +548,14 @@ config CHARGER_LP8788
 	help
 	  Say Y to enable support for the LP8788 linear charger.
 
+config BATTERY_NETWALKER
+	tristate "Sharp PC-Z1 NetWalker battery and AC adapter"
+	depends on MFD_MC13XXX && SPI_MASTER && OF
+	help
+	  Battery voltage, capacity and charge state, and AC adapter
+	  presence of the Sharp PC-Z1 NetWalker (MC13892 ADC and TI
+	  bq24105 status lines).
+
 config CHARGER_GPIO
 	tristate "GPIO charger"
 	depends on GPIOLIB || COMPILE_TEST

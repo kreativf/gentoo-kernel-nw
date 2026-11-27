@@ -41,6 +41,7 @@ struct mc13xxx {
 	int flags;
 
 	int adcflags;
+	bool adc_input_buffer;
 
 	struct gpio_descs *poweroff_gpios;
 };

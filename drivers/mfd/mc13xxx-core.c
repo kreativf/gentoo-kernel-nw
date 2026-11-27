@@ -307,12 +307,16 @@ int mc13xxx_adc_do_conversion(struct mc13xxx *mc13xxx, unsigned int mode,
 
 	case MC13XXX_ADC_MODE_SINGLE_CHAN:
 		adc0 |= old_adc0 & MC13XXX_ADC0_CONFIG_MASK;
+		if (mc13xxx->adc_input_buffer)
+			adc0 |= MC13892_ADC0_BUFFEN;
 		adc1 |= (channel & 0x7) << MC13XXX_ADC1_CHAN0_SHIFT;
 		adc1 |= MC13XXX_ADC1_RAND;
 		break;
 
 	case MC13XXX_ADC_MODE_MULT_CHAN:
 		adc0 |= old_adc0 & MC13XXX_ADC0_CONFIG_MASK;
+		if (mc13xxx->adc_input_buffer)
+			adc0 |= MC13892_ADC0_BUFFEN;
 		adc1 |= 4 << MC13XXX_ADC1_CHAN1_SHIFT;
 		break;
 
@@ -531,6 +535,14 @@ int mc13xxx_common_init(struct device *dev)
 
 	if (mc13xxx_probe_flags_dt(mc13xxx) < 0 && pdata)
 		mc13xxx->flags = pdata->flags;
+
+	/*
+	 * MC13892 ADC input buffer (ADC0 BUFFEN) for high-impedance dividers
+	 * on the general purpose inputs; Sharp's NetWalker kernel enables it
+	 * for ADIN5/ADIN7, without it battery readings come out ~4% low.
+	 */
+	mc13xxx->adc_input_buffer = of_property_read_bool(dev->of_node,
+					"fsl,mc13892-adc-input-buffer");
 
 	if (pdata) {
 		mc13xxx_add_subdevice_pdata(mc13xxx, "%s-regulator",
