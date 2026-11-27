@@ -525,10 +525,16 @@ static inline void inc_txqtail(struct ks_wlan_private *priv)
 	priv->tx_dev.qtail = (priv->tx_dev.qtail + 1) % TX_DEVICE_BUFF_SIZE;
 }
 
+/*
+ * The queues are filled at qtail (producer) and drained at qhead (consumer),
+ * so the CIRC_* "head" argument is qtail. Despite their names, the
+ * *_has_space() helpers are used everywhere as "queue is not empty" (Sharp's
+ * cnt_txqbody(priv) > 0).
+ */
 static inline bool txq_has_space(struct ks_wlan_private *priv)
 {
-	return (CIRC_SPACE(priv->tx_dev.qhead, priv->tx_dev.qtail,
-			   TX_DEVICE_BUFF_SIZE) > 0);
+	return CIRC_CNT(priv->tx_dev.qtail, priv->tx_dev.qhead,
+			TX_DEVICE_BUFF_SIZE) > 0;
 }
 
 static inline void inc_rxqhead(struct ks_wlan_private *priv)
@@ -543,20 +549,20 @@ static inline void inc_rxqtail(struct ks_wlan_private *priv)
 
 static inline bool rxq_has_space(struct ks_wlan_private *priv)
 {
-	return (CIRC_SPACE(priv->rx_dev.qhead, priv->rx_dev.qtail,
-			   RX_DEVICE_BUFF_SIZE) > 0);
+	return CIRC_CNT(priv->rx_dev.qtail, priv->rx_dev.qhead,
+			RX_DEVICE_BUFF_SIZE) > 0;
 }
 
 static inline unsigned int txq_count(struct ks_wlan_private *priv)
 {
-	return CIRC_CNT_TO_END(priv->tx_dev.qhead, priv->tx_dev.qtail,
-			       TX_DEVICE_BUFF_SIZE);
+	return CIRC_CNT(priv->tx_dev.qtail, priv->tx_dev.qhead,
+			TX_DEVICE_BUFF_SIZE);
 }
 
 static inline unsigned int rxq_count(struct ks_wlan_private *priv)
 {
-	return CIRC_CNT_TO_END(priv->rx_dev.qhead, priv->rx_dev.qtail,
-			       RX_DEVICE_BUFF_SIZE);
+	return CIRC_CNT(priv->rx_dev.qtail, priv->rx_dev.qhead,
+			RX_DEVICE_BUFF_SIZE);
 }
 
 int ks_wlan_net_start(struct net_device *dev);
