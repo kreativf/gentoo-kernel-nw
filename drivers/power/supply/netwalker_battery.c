@@ -55,6 +55,7 @@ struct nw_battery {
 	int dcin_mv;
 	bool online;
 	bool valid;
+	unsigned long charging_seen;	/* jiffies of the last STAT1 = charging */
 };
 
 static int nw_convert(struct nw_battery *nw, unsigned int *batt_raw,
@@ -112,6 +113,9 @@ static void nw_update(struct nw_battery *nw)
 	nw->valid = true;
 	mutex_unlock(&nw->lock);
 
+	if (gpiod_get_value_cansleep(nw->stat1) > 0)
+		nw->charging_seen = jiffies;
+
 	if (nw->power_path)
 		gpiod_direction_output(nw->power_path, !nw->online);
 }
@@ -155,7 +159,14 @@ static int nw_status(struct nw_battery *nw)
 		return POWER_SUPPLY_STATUS_DISCHARGING;
 	if (complete > 0)
 		return POWER_SUPPLY_STATUS_FULL;
+	/*
+	 * The bq24105 pulses STAT1 during top-off charging; report charging
+	 * while it was seen within the last 30 s instead of flickering.
+	 */
 	if (charging > 0)
+		nw->charging_seen = jiffies;
+	if (nw->charging_seen &&
+	    time_before(jiffies, nw->charging_seen + 30 * HZ))
 		return POWER_SUPPLY_STATUS_CHARGING;
 	return POWER_SUPPLY_STATUS_NOT_CHARGING;
 }
