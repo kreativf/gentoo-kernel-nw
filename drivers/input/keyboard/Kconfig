@@ -740,6 +740,12 @@ config KEYBOARD_CROS_EC
 	  To compile this driver as a module, choose M here: the
 	  module will be called cros_ec_keyb.
 
+config KEYBOARD_CAP1014
+	tristate "SMSC/Microchip CAP1014 touch keys"
+	depends on I2C
+	help
+	  Capacitive touch keys of the Sharp PC-Z1 NetWalker.
+
 config KEYBOARD_CAP11XX
 	tristate "Microchip CAP11XX based touch sensors"
 	depends on OF && I2C

@@ -200,6 +200,12 @@ config MOUSE_PS2_SMBUS
 	bool
 	depends on MOUSE_PS2
 
+config MOUSE_OJ6SH
+	tristate "OJ6SH-T25 SPI optical joystick"
+	depends on SPI
+	help
+	  Optical finger navigation sensor of the Sharp PC-Z1 NetWalker.
+
 config MOUSE_SERIAL
 	tristate "Serial mouse"
 	select SERIO

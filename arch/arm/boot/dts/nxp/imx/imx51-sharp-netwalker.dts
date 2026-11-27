@@ -127,18 +127,6 @@
 			wakeup-source;
 		};
 
-		/* OJ6SH pointer click buttons, until an OJ6SH driver exists */
-		button-left {
-			label = "Left Click";
-			gpios = <&gpio2 22 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_LEFT>;
-		};
-
-		button-right {
-			label = "Right Click";
-			gpios = <&gpio2 23 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_RIGHT>;
-		};
 	};
 
 	/*
@@ -432,6 +420,19 @@
 			};
 		};
 	};
+	/* OJ6SH-T25 optical joystick with the two click buttons */
+	joystick@2 {
+		compatible = "sharp,oj6sh-t25";
+		reg = <2>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_oj6sh>;
+		spi-max-frequency = <2500000>;
+		interrupts-extended = <&gpio3 15 IRQ_TYPE_LEVEL_LOW>;
+		shutdown-gpios = <&gpio3 14 GPIO_ACTIVE_HIGH>;
+		left-button-gpios = <&gpio2 22 GPIO_ACTIVE_LOW>;
+		right-button-gpios = <&gpio2 23 GPIO_ACTIVE_LOW>;
+	};
+
 };
 
 &esdhc1 {
@@ -468,6 +469,25 @@
 	 */
 	sdhci-caps-mask = <0x0 0x00580000>;
 	status = "okay";
+};
+
+&i2c1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_i2c1>;
+	clock-frequency = <100000>;
+	status = "okay";
+
+	/* capacitive touch keys above the keyboard (Home, WWW, Mail, F24) */
+	touchkey@28 {
+		compatible = "microchip,cap1014";
+		reg = <0x28>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_cap1014>;
+		interrupts-extended = <&gpio3 25 IRQ_TYPE_LEVEL_HIGH>;
+		reset-gpios = <&gpio3 12 GPIO_ACTIVE_HIGH>;
+		/* NOR dev_params[0x50] on this unit */
+		microchip,sensor-threshold = <0x27>;
+	};
 };
 
 &ipu_di0_disp1 {
@@ -556,6 +576,13 @@
 		>;
 	};
 
+	pinctrl_cap1014: cap1014grp {
+		fsl,pins = <
+			MX51_PAD_NANDF_D15__GPIO3_25		0xa4	/* ALERT */
+			MX51_PAD_GPIO_NAND__GPIO_NAND		0x80	/* RESET (GPIO3_12) */
+		>;
+	};
+
 	pinctrl_esdhc1: esdhc1grp {
 		fsl,pins = <
 			MX51_PAD_SD1_CMD__SD1_CMD		0x40000004
@@ -584,8 +611,6 @@
 		fsl,pins = <
 			MX51_PAD_EIM_A27__GPIO2_21		0x100	/* power */
 			MX51_PAD_CSI2_D19__GPIO4_12		0x100	/* lid */
-			MX51_PAD_EIM_EB2__GPIO2_22		0x100	/* left click */
-			MX51_PAD_EIM_EB3__GPIO2_23		0x100	/* right click */
 		>;
 	};
 
@@ -637,6 +662,22 @@
 	pinctrl_power_hold: powerholdgrp {
 		fsl,pins = <
 			MX51_PAD_UART3_TXD__GPIO1_23		0x85
+		>;
+	};
+
+	pinctrl_i2c1: i2c1grp {
+		fsl,pins = <
+			MX51_PAD_EIM_D16__I2C1_SDA		0x4000010d
+			MX51_PAD_EIM_D19__I2C1_SCL		0x40000001
+		>;
+	};
+
+	pinctrl_oj6sh: oj6shgrp {
+		fsl,pins = <
+			MX51_PAD_CSI1_HSYNC__GPIO3_15		0x1	/* MOTION */
+			MX51_PAD_CSI1_VSYNC__GPIO3_14		0x1	/* SHUTDOWN */
+			MX51_PAD_EIM_EB2__GPIO2_22		0x100	/* left click */
+			MX51_PAD_EIM_EB3__GPIO2_23		0x100	/* right click */
 		>;
 	};
 
