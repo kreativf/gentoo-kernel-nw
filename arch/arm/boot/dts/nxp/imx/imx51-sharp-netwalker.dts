@@ -176,6 +176,24 @@
 		};
 	};
 
+	/*
+	 * Bluetooth 2.0 module on UART3 (with RTS/CTS). Stock (gpio_bt_reset,
+	 * Fn+BT key) raises BT_RESETN (GPIO2_6) and BT_WAKEUP (GPIO2_7) to turn
+	 * it on and drops both to turn it off; it shares the WLBT clock gate
+	 * with the KS7010. Off at boot like stock: "rfkill unblock bluetooth".
+	 */
+	bt_rfkill: rfkill-bluetooth {
+		compatible = "rfkill-gpio";
+		label = "netwalker-bt";
+		radio-type = "bluetooth";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_bt_gpio>;
+		reset-gpios = <&gpio2 6 GPIO_ACTIVE_HIGH>;	/* BT_RESETN, 1 = run */
+		shutdown-gpios = <&gpio2 7 GPIO_ACTIVE_HIGH>;	/* BT_WAKEUP, 1 = on */
+		clocks = <&clk_wlbt>;
+		default-blocked;
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 		pinctrl-names = "default";
@@ -656,6 +674,16 @@
 	vcc-supply = <&vusb_reg>;
 };
 
+&uart3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_uart3>;
+	uart-has-rtscts;
+	/* SDMA (ROM scripts, no external firmware) can't do UART RX: PIO */
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	status = "okay";
+};
+
 &usbh1 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_usbh1>;
@@ -839,6 +867,23 @@
 	pinctrl_clk26mhz_audio: clk26mhzaudiogrp {
 		fsl,pins = <
 			MX51_PAD_CSPI1_RDY__GPIO4_26		0x05	/* audio_clk_en_b */
+		>;
+	};
+
+	pinctrl_uart3: uart3grp {
+		/* live pad values; stock UART3_HW_FLOW = 1 */
+		fsl,pins = <
+			MX51_PAD_EIM_D25__UART3_RXD		0xa5
+			MX51_PAD_EIM_D26__UART3_TXD		0xa5
+			MX51_PAD_EIM_D27__UART3_RTS		0xa5
+			MX51_PAD_EIM_D24__UART3_CTS		0xa5
+		>;
+	};
+
+	pinctrl_bt_gpio: btgpiogrp {
+		fsl,pins = <
+			MX51_PAD_EIM_D22__GPIO2_6		0x85	/* BT_RESETN */
+			MX51_PAD_EIM_D23__GPIO2_7		0x85	/* BT_WAKEUP */
 		>;
 	};
 
