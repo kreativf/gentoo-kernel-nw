@@ -1330,17 +1330,17 @@ static __le16 ks_wlan_cap(struct ks_wlan_private *priv)
 	return cpu_to_le16(capability);
 }
 
-static void init_request(struct ks_wlan_private *priv,
-			 struct hostif_request *req)
-{
-	req->phy_type = cpu_to_le16(priv->reg.phy_type);
-	req->cts_mode = cpu_to_le16(priv->reg.cts_mode);
-	req->scan_type = cpu_to_le16(priv->reg.scan_type);
-	req->rate_set.size = priv->reg.rate_set.size;
-	req->capability = ks_wlan_cap(priv);
-	memcpy(&req->rate_set.body[0], &priv->reg.rate_set.body[0],
-	       priv->reg.rate_set.size);
-}
+/* fills the members common to the four *_set_request structs */
+#define init_request(priv, pp)						\
+do {									\
+	(pp)->phy_type = cpu_to_le16((priv)->reg.phy_type);		\
+	(pp)->cts_mode = cpu_to_le16((priv)->reg.cts_mode);		\
+	(pp)->scan_type = cpu_to_le16((priv)->reg.scan_type);		\
+	(pp)->rate_set.size = (priv)->reg.rate_set.size;		\
+	(pp)->capability = ks_wlan_cap(priv);				\
+	memcpy(&(pp)->rate_set.body[0], &(priv)->reg.rate_set.body[0],	\
+	       (priv)->reg.rate_set.size);				\
+} while (0)
 
 static
 void hostif_ps_adhoc_set_request(struct ks_wlan_private *priv)
@@ -1351,7 +1351,7 @@ void hostif_ps_adhoc_set_request(struct ks_wlan_private *priv)
 	if (!pp)
 		return;
 
-	init_request(priv, &pp->request);
+	init_request(priv, pp);
 	pp->channel = cpu_to_le16(priv->reg.channel);
 
 	send_request_to_device(priv, pp, hif_align_size(sizeof(*pp)));
@@ -1361,12 +1361,17 @@ static
 void hostif_infrastructure_set_request(struct ks_wlan_private *priv, int event)
 {
 	struct hostif_infrastructure_set_request *pp;
+	size_t size = sizeof(*pp);
 
-	pp = hostif_generic_request(sizeof(*pp), event);
+	/* only HIF_INFRA_SET2_REQ carries the trailing bssid */
+	if (event == HIF_INFRA_SET_REQ)
+		size -= sizeof(pp->bssid);
+
+	pp = hostif_generic_request(size, event);
 	if (!pp)
 		return;
 
-	init_request(priv, &pp->request);
+	init_request(priv, pp);
 	pp->ssid.size = priv->reg.ssid.size;
 	memcpy(&pp->ssid.body[0], &priv->reg.ssid.body[0], priv->reg.ssid.size);
 	pp->beacon_lost_count =
@@ -1393,7 +1398,10 @@ void hostif_infrastructure_set_request(struct ks_wlan_private *priv, int event)
 		pp->channel_list.size = 14;
 	}
 
-	send_request_to_device(priv, pp, hif_align_size(sizeof(*pp)));
+	if (event == HIF_INFRA_SET2_REQ)
+		memcpy(pp->bssid, priv->reg.bssid, ETH_ALEN);
+
+	send_request_to_device(priv, pp, hif_align_size(size));
 }
 
 static
@@ -1405,7 +1413,7 @@ void hostif_adhoc_set_request(struct ks_wlan_private *priv)
 	if (!pp)
 		return;
 
-	init_request(priv, &pp->request);
+	init_request(priv, pp);
 	pp->channel = cpu_to_le16(priv->reg.channel);
 	pp->ssid.size = priv->reg.ssid.size;
 	memcpy(&pp->ssid.body[0], &priv->reg.ssid.body[0], priv->reg.ssid.size);
@@ -1422,7 +1430,7 @@ void hostif_adhoc_set2_request(struct ks_wlan_private *priv)
 	if (!pp)
 		return;
 
-	init_request(priv, &pp->request);
+	init_request(priv, pp);
 	pp->ssid.size = priv->reg.ssid.size;
 	memcpy(&pp->ssid.body[0], &priv->reg.ssid.body[0], priv->reg.ssid.size);
 

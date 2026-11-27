@@ -356,13 +356,11 @@ struct hostif_stop_request {
 #define CTS_MODE_FALSE	0
 #define CTS_MODE_TRUE	1
 
-struct hostif_request {
-	__le16 phy_type;
-	__le16 cts_mode;
-	__le16 scan_type;
-	__le16 capability;
-	struct rate_set16 rate_set;
-} __packed;
+/*
+ * The firmware expects the field order of the original vendor driver
+ * (Sharp 2.6.28 ks7010_sdio: hostif_*_set_request_t); the members are not
+ * at the same offsets in the four requests, so they cannot share a header.
+ */
 
 /**
  * struct hostif_ps_adhoc_set_request - pseudo adhoc mode
@@ -373,8 +371,12 @@ struct hostif_request {
  */
 struct hostif_ps_adhoc_set_request {
 	struct hostif_hdr header;
-	struct hostif_request request;
+	__le16 phy_type;
+	__le16 cts_mode;
 	__le16 channel;
+	struct rate_set16 rate_set;
+	__le16 capability;
+	__le16 scan_type;
 } __packed;
 
 #define AUTH_TYPE_OPEN_SYSTEM 0
@@ -389,12 +391,16 @@ struct hostif_ps_adhoc_set_request {
  */
 struct hostif_infrastructure_set_request {
 	struct hostif_hdr header;
-	struct hostif_request request;
+	__le16 phy_type;
+	__le16 cts_mode;
+	struct rate_set16 rate_set;
 	struct ssid ssid;
+	__le16 capability;
 	__le16 beacon_lost_count;
 	__le16 auth_type;
 	struct channel_list channel_list;
-	u8 bssid[ETH_ALEN];
+	__le16 scan_type;
+	u8 bssid[ETH_ALEN];	/* HIF_INFRA_SET2_REQ only */
 } __packed;
 
 /**
@@ -406,9 +412,13 @@ struct hostif_infrastructure_set_request {
  */
 struct hostif_adhoc_set_request {
 	struct hostif_hdr header;
-	struct hostif_request request;
-	struct ssid ssid;
+	__le16 phy_type;
+	__le16 cts_mode;
 	__le16 channel;
+	struct rate_set16 rate_set;
+	struct ssid ssid;
+	__le16 capability;
+	__le16 scan_type;
 } __packed;
 
 /**
@@ -420,9 +430,13 @@ struct hostif_adhoc_set_request {
  */
 struct hostif_adhoc_set2_request {
 	struct hostif_hdr header;
-	struct hostif_request request;
+	__le16 phy_type;
+	__le16 cts_mode;
 	__le16 reserved;
+	struct rate_set16 rate_set;
 	struct ssid ssid;
+	__le16 capability;
+	__le16 scan_type;
 	struct channel_list channel_list;
 	u8 bssid[ETH_ALEN];
 } __packed;
