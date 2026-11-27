@@ -21,6 +21,7 @@
 #include <linux/completion.h>
 #include <linux/of.h>
 #include <linux/bitfield.h>
+#include <linux/iopoll.h>
 #include <linux/log2.h>
 #include <linux/sizes.h>
 
@@ -88,7 +89,10 @@
 #define NFC_V3_ECC_STATUS_RESULT	(host->regs_axi + 0x38)
 
 #define NFC_V3_LAUNCH			(host->regs_axi + 0x40)
+#define NFC_V3_LAUNCH_AUTO_PROG		(1 << 6)
 #define NFC_V3_LAUNCH_AUTO_READ		(1 << 7)
+#define NFC_V3_LAUNCH_AUTO_ERASE	(1 << 9)
+#define NFC_V3_LAUNCH_AUTO_STATE	(1 << 12)
 
 #define NFC_V3_WRPROT			(host->regs_ip + 0x0)
 #define NFC_V3_WRPROT_LOCK_TIGHT	(1 << 0)
@@ -124,6 +128,8 @@
 
 #define NFC_V3_IPC			(host->regs_ip + 0x2C)
 #define NFC_V3_IPC_CREQ			(1 << 0)
+#define NFC_V3_IPC_RB			(1 << 28)
+#define NFC_V3_IPC_AUTO_PROG_DONE	(1 << 30)
 #define NFC_V3_IPC_INT			(1 << 31)
 
 #define NFC_V3_DELAY_LINE		(host->regs_ip + 0x34)
@@ -188,6 +194,13 @@ struct mxc_nand_host {
 	/* Sharp NetWalker "page striping" (two CS presented as one chip) */
 	bool			stripe;
 	bool			stripe_active;
+	bool			stripe_wr;		/* write window valid */
+	int			stripe_wr_first;	/* logical blocks */
+	int			stripe_wr_end;		/* exclusive */
+	u32			stripe_wr_dt[2];	/* DT offset, size */
+	u8			*stripe_wbuf;
+	int			(*stripe_core_write_oob)(struct mtd_info *mtd,
+					loff_t to, struct mtd_oob_ops *ops);
 
 	struct completion	op_completion;
 
@@ -1424,11 +1437,12 @@ MODULE_DEVICE_TABLE(of, mxcnd_dt_ids);
  * 0x00121609) and issues the same two AUTO_READs, so the data is read
  * exactly the way the stock kernel reads it.
  *
- * Only reads are implemented. Writing is refused at the MTD level
- * (MTD_WRITEABLE cleared, erase/write/markbad return -EROFS), at the ECC
- * level (write hooks return -EROFS) and at the exec_op level (no program,
- * erase or other modifying opcode reaches the controller). No BBT is ever
- * written: the bad block table is taken read-only from Sharp's on-flash BBT.
+ * Program and erase are only possible inside an optional DT write window
+ * (see below) and only through the AUTO_PROG/AUTO_ERASE code here; without
+ * the window the device is read-only. No program, erase or other modifying
+ * opcode ever goes through exec_op. No BBT is ever written: the bad block
+ * table is taken read-only from Sharp's on-flash BBT, blocks marked bad at
+ * run time are marked in memory only.
  */
 #define STRIPE_NCS		2
 #define STRIPE_PHYS_PAGE	4096
@@ -1483,6 +1497,11 @@ static void mxcnd_stripe_pre_scan(struct mxc_nand_host *host)
 	tmp &= ~(NFC_V3_CONFIG3_ADD_OP(3) | NFC_V3_CONFIG3_NUM_OF_DEVICES(7));
 	writel(tmp, NFC_V3_CONFIG3);
 	mxcnd_stripe_set_cs(host, 0);
+}
+
+static void mxcnd_stripe_bbt_mark(struct nand_chip *chip, int block, u8 code)
+{
+	chip->bbt[block >> 2] |= code << ((block & 3) * 2);
 }
 
 /* One half (CS0 or CS1) of logical page @page into host->data_buf */
@@ -1602,8 +1621,280 @@ static int mxcnd_stripe_read_oob(struct nand_chip *chip, int page)
 	return 0;
 }
 
+/*
+ * Writing (DT "fsl,sharp-striping-writable" = <offset size>)
+ *
+ * Program and erase are allowed only for logical eraseblocks inside that
+ * window, never for blocks the (Sharp) BBT marks bad or reserved and never
+ * at or above the BBT area (block 4091). Every entry point checks this:
+ * the MTD erase/write/markbad hooks and again the ECC write_page hook and
+ * the low-level erase. Without the property the device stays read-only.
+ *
+ * Register sequences as in Sharp's auto_cmd_interleave() / get_dev_status():
+ * AUTO_PROG / AUTO_ERASE at rows 2R and 2R + 1 with the ADD_OP=1 setup and
+ * the hardware 4-bit ECC enabled, then AUTO_STATE on each chip (ACTIVE_CS)
+ * until ready, failing on NAND_STATUS_FAIL. The OOB is never taken from the
+ * caller: the spare buffer is all 0xff, so on flash it holds only 0xff and
+ * the ECC bytes the NFC inserts - what the stock driver writes for every
+ * MTD/UBI write (the core fills oob_poi with 0xff).
+ */
+static bool mxcnd_stripe_blk_writable(struct mxc_nand_host *host, int block)
+{
+	struct nand_chip *chip = &host->nand;
+	u8 e;
+
+	if (!host->stripe_wr || !chip->bbt || block < 0 ||
+	    block >= SHARP_BBT_FIRST ||
+	    block < host->stripe_wr_first || block >= host->stripe_wr_end)
+		return false;
+
+	e = (chip->bbt[block >> 2] >> ((block & 3) * 2)) & 0x3;
+
+	return e == 0;	/* good */
+}
+
+static bool mxcnd_stripe_range_writable(struct mxc_nand_host *host,
+					loff_t ofs, u64 len)
+{
+	struct nand_chip *chip = &host->nand;
+	int shift = chip->phys_erase_shift;
+	loff_t end = ofs + len;
+	int b;
+
+	if (ofs < 0 || !len || end < ofs)
+		return false;
+
+	for (b = ofs >> shift; b <= (end - 1) >> shift; b++)
+		if (!mxcnd_stripe_blk_writable(host, b))
+			return false;
+
+	return true;
+}
+
+static void mxcnd_stripe_get_device(struct nand_chip *chip)
+{
+	/* as nand_get_device() */
+	while (1) {
+		mutex_lock(&chip->lock);
+		if (!chip->suspended) {
+			mutex_lock(&chip->controller->lock);
+			return;
+		}
+		mutex_unlock(&chip->lock);
+		wait_event(chip->resume_wq, !chip->suspended);
+	}
+}
+
+static void mxcnd_stripe_release_device(struct nand_chip *chip)
+{
+	mutex_unlock(&chip->controller->lock);
+	mutex_unlock(&chip->lock);
+}
+
+static int mxcnd_stripe_poll_ipc(struct mxc_nand_host *host, u32 bit,
+				 unsigned int timeout_us)
+{
+	u32 val;
+
+	return readl_poll_timeout(NFC_V3_IPC, val, val & bit, 1, timeout_us);
+}
+
+/* AUTO_STATE on @cs until ready (get_dev_status()/read_dev_status()) */
+static int mxcnd_stripe_status(struct mxc_nand_host *host, int cs, u8 *status)
+{
+	unsigned long timeout = jiffies + msecs_to_jiffies(100);
+	int ret;
+
+	mxcnd_stripe_set_cs(host, cs);
+	writel(readl(NFC_V3_IPC) & ~NFC_V3_IPC_INT, NFC_V3_IPC);
+	for (;;) {
+		writel(NFC_V3_LAUNCH_AUTO_STATE, NFC_V3_LAUNCH);
+		ret = wait_op_done(host, false);
+		if (ret)
+			break;
+		*status = (readl(NFC_V3_CONFIG1) >> 16) & 0xff;
+		if (*status & NAND_STATUS_READY)
+			break;
+		if (time_after(jiffies, timeout)) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		udelay(10);
+	}
+	mxcnd_stripe_set_cs(host, 0);
+
+	return ret;
+}
+
+static int mxcnd_stripe_check_status(struct mxc_nand_host *host,
+				     const char *what, int block_or_page)
+{
+	int cs, ret = 0;
+	u8 st[STRIPE_NCS] = { };
+
+	for (cs = 0; cs < STRIPE_NCS; cs++) {
+		int r = mxcnd_stripe_status(host, cs, &st[cs]);
+
+		if (r) {
+			dev_err(host->dev, "page striping: %s %d: CS%d status timeout\n",
+				what, block_or_page, cs);
+			ret = r;
+		} else if (!(st[cs] & NAND_STATUS_WP)) {
+			dev_err(host->dev, "page striping: %s %d: CS%d write protected (status %02x)\n",
+				what, block_or_page, cs, st[cs]);
+			ret = -EROFS;
+		} else if (st[cs] & NAND_STATUS_FAIL) {
+			dev_err(host->dev, "page striping: %s %d: CS%d FAILED (status %02x)\n",
+				what, block_or_page, cs, st[cs]);
+			ret = -EIO;
+		}
+	}
+
+	return ret;
+}
+
+/* erase logical block @block: block @block on CS0 and CS1 */
+static int mxcnd_stripe_erase_block(struct mxc_nand_host *host, int block)
+{
+	struct nand_chip *chip = &host->nand;
+	u32 page = (u32)block << (chip->phys_erase_shift - chip->page_shift);
+	int cs, ret = 0;
+
+	if (!mxcnd_stripe_blk_writable(host, block))
+		return -EROFS;
+
+	writel(NAND_CMD_ERASE1 | (NAND_CMD_ERASE2 << 8), NFC_V3_FLASH_CMD);
+	for (cs = 0; cs < STRIPE_NCS && !ret; cs++) {
+		/* mxc_do_addr_cycle(mtd, -1, row): row only, in ADDR0 */
+		writel((page << 1) | cs, NFC_V3_FLASH_ADDR0);
+		writel(0, NFC_V3_FLASH_ADDR8);
+		writel(readl(NFC_V3_IPC) & ~NFC_V3_IPC_INT, NFC_V3_IPC);
+		writel(NFC_V3_LAUNCH_AUTO_ERASE, NFC_V3_LAUNCH);
+		ret = wait_op_done(host, true);
+	}
+	if (ret) {
+		dev_err(host->dev, "page striping: erase %d: NFC timeout\n", block);
+		return ret;
+	}
+
+	return mxcnd_stripe_check_status(host, "erase block", block);
+}
+
+/* number of 0 bits in @len bytes (an erased page reads all 0xff) */
+static unsigned int mxcnd_stripe_zero_bits(const u8 *buf, size_t len)
+{
+	unsigned int n = 0;
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		n += hweight8((u8)~buf[i]);
+
+	return n;
+}
+
+/* the programmed page must be erased: MLC, one program per page and erase */
+#define STRIPE_ERASED_MAX_ZERO_BITS	8	/* per chip half, data + OOB */
+
 static int mxcnd_stripe_write_page(struct nand_chip *chip, const uint8_t *buf,
 				   int oob_required, int page)
+{
+	struct mtd_info *mtd = nand_to_mtd(chip);
+	struct mxc_nand_host *host = nand_get_controller_data(chip);
+	int block = page >> (chip->phys_erase_shift - chip->page_shift);
+	unsigned int bf = 0, failed, z;
+	int cs, i, ret = 0;
+	u32 tmp;
+
+	if (!mxcnd_stripe_blk_writable(host, block)) {
+		dev_err(host->dev, "page striping: refusing to program page %d (block %d)\n",
+			page, block);
+		return -EROFS;
+	}
+
+	if (oob_required &&
+	    memchr_inv(chip->oob_poi, 0xff, mtd->oobsize)) {
+		dev_err(host->dev, "page striping: OOB data is not supported\n");
+		return -EINVAL;
+	}
+
+	/* not programmed since the last erase? */
+	ret = mxcnd_stripe_read(chip, page, false, &bf);
+	if (ret)
+		return ret;
+	for (cs = 0; cs < STRIPE_NCS; cs++) {
+		z = mxcnd_stripe_zero_bits(host->data_buf + cs * STRIPE_PHYS_PAGE,
+					   STRIPE_PHYS_PAGE) +
+		    mxcnd_stripe_zero_bits(host->data_buf + mtd->writesize +
+					   cs * STRIPE_PHYS_OOB, STRIPE_PHYS_OOB);
+		if (z > STRIPE_ERASED_MAX_ZERO_BITS) {
+			dev_err(host->dev, "page striping: page %d CS%d is not erased (%u zero bits), not programming it\n",
+				page, cs, z);
+			return -EIO;
+		}
+	}
+
+	memcpy(host->stripe_wbuf, buf, mtd->writesize);
+
+	host->devtype_data->enable_hwecc(chip, true);
+	writel(NAND_CMD_SEQIN | (NAND_CMD_PAGEPROG << 8), NFC_V3_FLASH_CMD);
+	for (cs = 0; cs < STRIPE_NCS && !ret; cs++) {
+		u32 row = ((u32)page << 1) | cs;
+
+		writel((row & 0xffff) << 16, NFC_V3_FLASH_ADDR0);
+		tmp = readl(NFC_V3_FLASH_ADDR8) & 0xffff0000;
+		writel(tmp | (row >> 16), NFC_V3_FLASH_ADDR8);
+
+		memcpy32_toio(host->main_area0,
+			      host->stripe_wbuf + cs * STRIPE_PHYS_PAGE,
+			      STRIPE_PHYS_PAGE);
+		/* the NFC buffer takes no byte writes */
+		for (i = 0; i < STRIPE_SECTORS * STRIPE_SPARE_CHUNK; i += 4)
+			__raw_writel(0xffffffff, host->spare0 +
+				     (i / STRIPE_SPARE_CHUNK) * host->devtype_data->spare_len +
+				     i % STRIPE_SPARE_CHUNK);
+
+		tmp = readl(NFC_V3_CONFIG1);
+		tmp &= ~NFC_V3_CONFIG1_RBA(7);
+		writel(tmp, NFC_V3_CONFIG1);
+
+		writel(readl(NFC_V3_IPC) & ~NFC_V3_IPC_INT, NFC_V3_IPC);
+		writel(NFC_V3_LAUNCH_AUTO_PROG, NFC_V3_LAUNCH);
+		/* stock: wait for auto_prog_done before the next half */
+		ret = mxcnd_stripe_poll_ipc(host, NFC_V3_IPC_AUTO_PROG_DONE, 10000);
+	}
+	if (!ret)
+		ret = wait_op_done(host, true);
+	if (!ret)
+		ret = mxcnd_stripe_poll_ipc(host, NFC_V3_IPC_RB, 100000);
+	host->devtype_data->enable_hwecc(chip, false);
+	if (ret) {
+		dev_err(host->dev, "page striping: program %d: NFC timeout\n", page);
+		return ret;
+	}
+
+	ret = mxcnd_stripe_check_status(host, "program page", page);
+	if (ret)
+		return ret;
+
+	/* read back with ECC and compare */
+	failed = mtd->ecc_stats.failed;
+	bf = 0;
+	ret = mxcnd_stripe_read(chip, page, true, &bf);
+	if (ret)
+		return ret;
+	if (mtd->ecc_stats.failed != failed ||
+	    memcmp(host->data_buf, host->stripe_wbuf, mtd->writesize)) {
+		dev_err(host->dev, "page striping: program %d: verify FAILED\n",
+			page);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+static int mxcnd_stripe_write_page_raw(struct nand_chip *chip,
+				       const uint8_t *buf, int oob_required,
+				       int page)
 {
 	return -EROFS;
 }
@@ -1616,18 +1907,85 @@ static int mxcnd_stripe_write_oob(struct nand_chip *chip, int page)
 static int mxcnd_stripe_mtd_erase(struct mtd_info *mtd,
 				  struct erase_info *instr)
 {
-	return -EROFS;
+	struct nand_chip *chip = mtd_to_nand(mtd);
+	struct mxc_nand_host *host = nand_get_controller_data(chip);
+	int shift = chip->phys_erase_shift;
+	int pages_per_block = 1 << (shift - chip->page_shift);
+	int b, first, last, ret = 0;
+
+	if ((instr->addr | instr->len) & (mtd->erasesize - 1) ||
+	    !mxcnd_stripe_range_writable(host, instr->addr, instr->len)) {
+		dev_err(host->dev, "page striping: refusing to erase 0x%llx+0x%llx\n",
+			(unsigned long long)instr->addr,
+			(unsigned long long)instr->len);
+		instr->fail_addr = instr->addr;
+		return -EROFS;
+	}
+
+	first = instr->addr >> shift;
+	last = (instr->addr + instr->len - 1) >> shift;
+
+	mxcnd_stripe_get_device(chip);
+	nand_select_target(chip, 0);
+	for (b = first; b <= last; b++) {
+		int page = b * pages_per_block;
+
+		if (chip->pagecache.page >= page &&
+		    chip->pagecache.page < page + pages_per_block)
+			chip->pagecache.page = -1;
+
+		ret = mxcnd_stripe_erase_block(host, b);
+		if (ret) {
+			instr->fail_addr = (loff_t)b << shift;
+			break;
+		}
+	}
+	nand_deselect_target(chip);
+	mxcnd_stripe_release_device(chip);
+
+	return ret;
 }
 
 static int mxcnd_stripe_mtd_write_oob(struct mtd_info *mtd, loff_t to,
 				      struct mtd_oob_ops *ops)
 {
-	return -EROFS;
+	struct nand_chip *chip = mtd_to_nand(mtd);
+	struct mxc_nand_host *host = nand_get_controller_data(chip);
+
+	if (!ops->datbuf || ops->oobbuf || ops->ooblen ||
+	    ops->mode == MTD_OPS_RAW ||
+	    !mxcnd_stripe_range_writable(host, to, ops->len)) {
+		dev_err(host->dev, "page striping: refusing to write 0x%llx+0x%zx%s\n",
+			(unsigned long long)to, ops->len,
+			ops->oobbuf || ops->ooblen || ops->mode == MTD_OPS_RAW ?
+			" (raw/OOB write)" : "");
+		return -EROFS;
+	}
+
+	/* nand_write_oob() -> nand_do_write_ops() -> ecc.write_page */
+	return host->stripe_core_write_oob(mtd, to, ops);
 }
 
+/* Never written to flash: the Sharp BBT stays as the stock kernel left it */
 static int mxcnd_stripe_mtd_markbad(struct mtd_info *mtd, loff_t ofs)
 {
-	return -EROFS;
+	struct nand_chip *chip = mtd_to_nand(mtd);
+	struct mxc_nand_host *host = nand_get_controller_data(chip);
+	int block = ofs >> chip->phys_erase_shift;
+
+	if (!mxcnd_stripe_blk_writable(host, block))
+		return -EROFS;
+
+	mxcnd_stripe_get_device(chip);
+	mxcnd_stripe_bbt_mark(chip, block, STRIPE_BBT_WORN);
+	mtd->ecc_stats.badblocks++;
+	mxcnd_stripe_release_device(chip);
+
+	dev_crit(host->dev,
+		 "page striping: block %d (0x%09llx) marked bad IN MEMORY ONLY - the BBT on flash is not updated, the block is good again after a reload\n",
+		 block, (u64)ofs);
+
+	return 0;
 }
 
 /*
@@ -1783,13 +2141,16 @@ static int mxcnd_stripe_setup(struct nand_chip *chip)
 	if (!host->data_buf)
 		return -ENOMEM;
 	host->used_oobsize = STRIPE_PHYS_OOB;
+	host->stripe_wbuf = devm_kzalloc(host->dev, mtd->writesize, GFP_KERNEL);
+	if (!host->stripe_wbuf)
+		return -ENOMEM;
 
 	chip->ecc.read_page = mxcnd_stripe_read_page;
 	chip->ecc.read_page_raw = mxcnd_stripe_read_page_raw;
 	chip->ecc.read_oob = mxcnd_stripe_read_oob;
 	chip->ecc.read_oob_raw = mxcnd_stripe_read_oob;
 	chip->ecc.write_page = mxcnd_stripe_write_page;
-	chip->ecc.write_page_raw = mxcnd_stripe_write_page;
+	chip->ecc.write_page_raw = mxcnd_stripe_write_page_raw;
 	chip->ecc.write_oob = mxcnd_stripe_write_oob;
 	chip->ecc.write_oob_raw = mxcnd_stripe_write_oob;
 
@@ -1836,12 +2197,10 @@ static int mxcnd_sharp_bbt_find(struct nand_chip *chip, const char *pattern,
 	return -ENOENT;
 }
 
-static void mxcnd_stripe_bbt_mark(struct nand_chip *chip, int block, u8 code)
-{
-	chip->bbt[block >> 2] |= code << ((block & 3) * 2);
-}
-
-/* Read-only use of Sharp's on-flash BBT, fallback: in-memory OOB scan */
+/*
+ * Read-only use of Sharp's on-flash BBT (returns 1), fallback: in-memory
+ * OOB scan (returns 0)
+ */
 static int mxcnd_stripe_bbt(struct mxc_nand_host *host)
 {
 	struct nand_chip *chip = &host->nand;
@@ -1924,16 +2283,46 @@ static int mxcnd_stripe_bbt(struct mxc_nand_host *host)
 	dev_info(host->dev, "Sharp BBT: using %s at block %d v%d: %d bad, %d reserved blocks\n",
 		 blk == main_blk ? "main" : "mirror", blk, ver, bad, reserved);
 
-	return 0;
+	return 1;
 }
 
-/* after nand_scan(): make the device read-only, BBT, stock size */
+/* after nand_scan(): BBT, write window, own erase/write hooks, stock size */
 static int mxcnd_stripe_post_scan(struct mxc_nand_host *host)
 {
-	struct mtd_info *mtd = nand_to_mtd(&host->nand);
+	struct nand_chip *chip = &host->nand;
+	struct mtd_info *mtd = nand_to_mtd(chip);
+	u32 wofs = host->stripe_wr_dt[0], wlen = host->stripe_wr_dt[1];
+	bool sharp_bbt;
 	int ret;
 
-	mtd->flags &= ~MTD_WRITEABLE;
+	ret = mxcnd_stripe_bbt(host);
+	if (ret < 0)
+		return ret;
+	sharp_bbt = ret > 0;
+
+	/*
+	 * Write window: eraseblock aligned, below the BBT area, and only
+	 * with Sharp's BBT known (bad blocks must never be programmed).
+	 */
+	if (wlen) {
+		if ((wofs | wlen) & (mtd->erasesize - 1) ||
+		    (u64)wofs + wlen > (u64)SHARP_BBT_FIRST << chip->phys_erase_shift) {
+			dev_err(host->dev, "page striping: invalid writable window 0x%x+0x%x, read-only\n",
+				wofs, wlen);
+		} else if (!sharp_bbt) {
+			dev_err(host->dev, "page striping: no Sharp BBT, read-only\n");
+		} else {
+			host->stripe_wr_first = wofs >> chip->phys_erase_shift;
+			host->stripe_wr_end = (wofs + wlen) >> chip->phys_erase_shift;
+			host->stripe_wr = true;
+		}
+	}
+
+	/* program/erase go through the AUTO_* code only, never exec_op */
+	host->stripe_core_write_oob = mtd->_write_oob;
+	chip->controller->controller_wp = true;	/* no STATUS via exec_op */
+	if (!host->stripe_wr)
+		mtd->flags &= ~MTD_WRITEABLE;
 	mtd->_erase = mxcnd_stripe_mtd_erase;
 	mtd->_write_oob = mxcnd_stripe_mtd_write_oob;
 	mtd->_block_markbad = mxcnd_stripe_mtd_markbad;
@@ -1941,18 +2330,19 @@ static int mxcnd_stripe_post_scan(struct mxc_nand_host *host)
 	mtd->_lock = NULL;
 	mtd->_unlock = NULL;
 
-	ret = mxcnd_stripe_bbt(host);
-	if (ret)
-		return ret;
-
 	/*
 	 * The stock kernel drops the last logical eraseblock (its mtd->size
 	 * is 32 bit): 2 * (2 GiB - 512 KiB). Keep that size.
 	 */
 	mtd->size -= mtd->erasesize;
 
-	dev_info(host->dev, "page striping: read-only, %llu bytes\n",
-		 (unsigned long long)mtd->size);
+	if (host->stripe_wr)
+		dev_info(host->dev, "page striping: %llu bytes, WRITABLE only blocks %d..%d (0x%x..0x%x), rest read-only\n",
+			 (unsigned long long)mtd->size, host->stripe_wr_first,
+			 host->stripe_wr_end - 1, wofs, wofs + wlen);
+	else
+		dev_info(host->dev, "page striping: read-only, %llu bytes\n",
+			 (unsigned long long)mtd->size);
 
 	return 0;
 }
@@ -2316,6 +2706,10 @@ static int mxcnd_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "page striping is only supported on i.MX51\n");
 		return -EINVAL;
 	}
+	if (host->stripe)
+		of_property_read_u32_array(pdev->dev.of_node,
+					   "fsl,sharp-striping-writable",
+					   host->stripe_wr_dt, 2);
 
 	if (!host->devtype_data->setup_interface)
 		this->options |= NAND_KEEP_TIMINGS;
