@@ -314,7 +314,7 @@ int get_ap_information(struct ks_wlan_private *priv, struct ap_info *ap_info,
 		case WLAN_EID_ERP_INFO:
 			break;
 		default:
-			netdev_err(priv->net_dev,
+			netdev_dbg(priv->net_dev,
 				   "unknown Element ID=%d\n", *bp);
 			break;
 		}
@@ -434,9 +434,12 @@ void hostif_data_indication(struct ks_wlan_private *priv)
 
 	/* source address check */
 	if (ether_addr_equal(&priv->eth_addr[0], eth_hdr->h_source)) {
-		netdev_err(priv->net_dev, "invalid : source is own mac address !!\n");
-		netdev_err(priv->net_dev, "eth_hdrernet->h_dest=%pM\n", eth_hdr->h_source);
-		priv->nstats.rx_errors++;
+		/*
+		 * Our own broadcast/multicast frames, repeated by the AP to all
+		 * stations: normal, drop silently (not an rx error).
+		 */
+		netdev_dbg(priv->net_dev, "dropping own frame (dest %pM)\n",
+			   eth_hdr->h_dest);
 		return;
 	}
 
