@@ -1093,6 +1093,7 @@ int hostif_data_request(struct ks_wlan_private *priv, struct sk_buff *skb)
 		goto err_kfree_skb;
 	}
 
+	pp->reserved = 0;	/* was sent uninitialized (vendor driver too) */
 	p = (unsigned char *)pp->data;
 
 	buffer = skb->data;
