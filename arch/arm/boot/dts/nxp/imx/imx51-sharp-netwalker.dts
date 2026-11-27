@@ -33,6 +33,27 @@
 		reg = <0x90000000 0x1e000000>;
 	};
 
+	/*
+	 * Crash log (pstore/ramoops) in the second-to-last MiB of RAM. It must
+	 * be reserved here: given only as ramoops.* kernel parameters, the
+	 * region stayed in the page allocator and inside the CMA pool, so
+	 * USB DMA buffers and the crash log overwrote each other.
+	 */
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		ramoops@af000000 {
+			compatible = "ramoops";
+			reg = <0xaf000000 0x100000>;
+			no-map;
+			record-size = <0x20000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x20000>;
+		};
+	};
+
 	ckih1 {
 		clock-frequency = <22579200>;
 	};
@@ -133,6 +154,7 @@
 		reset-gpios = <&gpio2 24 GPIO_ACTIVE_LOW>;
 		clocks = <&clk_wlbt>;
 		clock-names = "ext_clock";
+		post-power-on-delay-ms = <200>;
 	};
 
 	/* USB2514 hub reset, modelled as the host1 vbus like on Babbage */
