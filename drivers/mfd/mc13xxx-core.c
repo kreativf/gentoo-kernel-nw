@@ -8,6 +8,9 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
+#include <linux/reboot.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
@@ -419,6 +422,44 @@ static inline int mc13xxx_probe_flags_dt(struct mc13xxx *mc13xxx)
 }
 #endif
 
+/*
+ * MC13892 POWER_MISC (register 34): with PWGT1SPIEN/PWGT2SPIEN set, the
+ * PWGTxDRV power gate outputs follow the SPI bits instead of the WDI
+ * pin, which switches the gated supplies off. This is how Freescale's
+ * and Sharp's BSPs (mx51_babbage.c, mx51_erdos.c) power the board down.
+ */
+#define MC13892_POWERMISC		34
+#define MC13892_POWERMISC_PWGT1SPIEN	BIT(15)
+#define MC13892_POWERMISC_PWGT2SPIEN	BIT(16)
+
+static int mc13xxx_power_off(struct sys_off_data *data)
+{
+	struct mc13xxx *mc13xxx = data->cb_data;
+	struct gpio_descs *gpios = mc13xxx->poweroff_gpios;
+	int i;
+
+	/*
+	 * Board GPIOs to assert first, in DT order (e.g. power path and power
+	 * hold latch on the Sharp NetWalker, as in its vendor kernel).
+	 */
+	if (gpios)
+		for (i = 0; i < gpios->ndescs; i++)
+			gpiod_direction_output(gpios->desc[i], 1);
+
+	mc13xxx_lock(mc13xxx);
+	mc13xxx_reg_rmw(mc13xxx, MC13892_POWERMISC,
+			MC13892_POWERMISC_PWGT1SPIEN |
+			MC13892_POWERMISC_PWGT2SPIEN,
+			MC13892_POWERMISC_PWGT1SPIEN |
+			MC13892_POWERMISC_PWGT2SPIEN);
+	mc13xxx_unlock(mc13xxx);
+
+	mdelay(1000);
+	dev_err(mc13xxx->dev, "power off failed\n");
+
+	return NOTIFY_DONE;
+}
+
 int mc13xxx_common_init(struct device *dev)
 {
 	struct mc13xxx_platform_data *pdata = dev_get_platdata(dev);
@@ -493,6 +534,30 @@ int mc13xxx_common_init(struct device *dev)
 
 	if (mc13xxx->flags & MC13XXX_USE_RTC)
 		mc13xxx_add_subdevice(mc13xxx, "%s-rtc");
+
+	/*
+	 * Runs in the sleepable "prepare" stage: the PMIC sits behind SPI,
+	 * which can't be used from the final atomic power-off stage.
+	 */
+	if (of_device_is_system_power_controller(dev->of_node) &&
+	    !strcmp(mc13xxx->variant->name, "mc13892")) {
+		/* left exactly as the bootloader set them until power-off */
+		mc13xxx->poweroff_gpios =
+			devm_gpiod_get_array_optional(dev, "poweroff",
+						      GPIOD_ASIS);
+		if (IS_ERR(mc13xxx->poweroff_gpios))
+			return dev_err_probe(dev,
+					     PTR_ERR(mc13xxx->poweroff_gpios),
+					     "poweroff-gpios\n");
+
+		ret = devm_register_sys_off_handler(dev,
+				SYS_OFF_MODE_POWER_OFF_PREPARE,
+				SYS_OFF_PRIO_DEFAULT,
+				mc13xxx_power_off, mc13xxx);
+		if (ret)
+			dev_warn(dev, "can't register power-off handler: %d\n",
+				 ret);
+	}
 
 	return 0;
 }

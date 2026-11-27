@@ -41,6 +41,8 @@ struct mc13xxx {
 	int flags;
 
 	int adcflags;
+
+	struct gpio_descs *poweroff_gpios;
 };
 
 int mc13xxx_common_init(struct device *dev);

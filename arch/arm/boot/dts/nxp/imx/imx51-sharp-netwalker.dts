@@ -294,6 +294,15 @@
 		interrupts = <8 IRQ_TYPE_LEVEL_HIGH>;
 		fsl,mc13xxx-uses-adc;
 		fsl,mc13xxx-uses-rtc;
+		/*
+		 * Power-off as in Sharp's kernel (mx51_erdos.c mxc_power_off):
+		 * BAT_AC2 (GPIO1_9) low = DC input power path, SYS_ON_OFF_CTL
+		 * power hold latch (GPIO1_23) low, then the PMIC power gates.
+		 * Both lines stay as RedBoot left them until then.
+		 */
+		system-power-controller;
+		poweroff-gpios = <&gpio1 9 GPIO_ACTIVE_LOW>,
+				 <&gpio1 23 GPIO_ACTIVE_LOW>;
 
 		/*
 		 * No voltage constraints anywhere: the regulator core then never
@@ -479,20 +488,6 @@
 	phy_type = "ulpi";
 	disable-over-current;
 	status = "okay";
-};
-
-&gpio1 {
-	/*
-	 * Keep the SYS_ON_OFF_CTL power latch high. Dropping it alone (without
-	 * Sharp's PMIC power-gate sequence) leaves the board unable to power on
-	 * again, so there is no gpio-poweroff yet: switch off from stock.
-	 */
-	power-hold-hog {
-		gpio-hog;
-		gpios = <23 GPIO_ACTIVE_HIGH>;
-		output-high;
-		line-name = "sys-on-off-ctl";
-	};
 };
 
 &gpio2 {
