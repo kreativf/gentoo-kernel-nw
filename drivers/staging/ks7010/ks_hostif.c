@@ -30,8 +30,9 @@ static inline void inc_smeqtail(struct ks_wlan_private *priv)
 
 static inline unsigned int cnt_smeqbody(struct ks_wlan_private *priv)
 {
-	return CIRC_CNT_TO_END(priv->sme_i.qhead, priv->sme_i.qtail,
-			       SME_EVENT_BUFF_SIZE);
+	/* filled at qtail, drained at qhead (see txq_count()) */
+	return CIRC_CNT(priv->sme_i.qtail, priv->sme_i.qhead,
+			SME_EVENT_BUFF_SIZE);
 }
 
 static inline u8 get_byte(struct ks_wlan_private *priv)
@@ -859,39 +860,37 @@ void hostif_associate_indication(struct ks_wlan_private *priv)
 	struct association_response *assoc_resp;
 	unsigned char *pb;
 	union iwreq_data wrqu;
-	char buf[IW_CUSTOM_MAX];
-	char *pbuf = &buf[0];
-	int i;
-
-	static const char associnfo_leader0[] = "ASSOCINFO(ReqIEs=";
-	static const char associnfo_leader1[] = " RespIEs=";
+	unsigned int req_len, resp_len;
 
 	assoc_req = (struct association_request *)(priv->rxp);
 	assoc_resp = (struct association_response *)(assoc_req + 1);
 	pb = (unsigned char *)(assoc_resp + 1);
+	req_len = le16_to_cpu(assoc_req->req_ies_size);
+	resp_len = le16_to_cpu(assoc_resp->resp_ies_size);
+
+	/*
+	 * Report the IEs as binary IWEVASSOCREQIE/IWEVASSOCRESPIE events
+	 * (wpa_supplicant's wext driver parses both). The old code hex-dumped
+	 * them into a 256-byte stack buffer as an "ASSOCINFO(...)" custom
+	 * event, which overflowed with real-world APs (stack-protector panic)
+	 * and was too big for IWEVCUSTOM anyway.
+	 */
+	if (req_len > IW_GENERIC_IE_MAX || resp_len > IW_GENERIC_IE_MAX ||
+	    sizeof(*assoc_req) + sizeof(*assoc_resp) + req_len + resp_len >
+	    priv->rx_size) {
+		netdev_err(priv->net_dev, "bad assoc IE sizes %u/%u (rx %u)\n",
+			   req_len, resp_len, priv->rx_size);
+		return;
+	}
 
 	memset(&wrqu, 0, sizeof(wrqu));
-	memcpy(pbuf, associnfo_leader0, sizeof(associnfo_leader0) - 1);
-	wrqu.data.length += sizeof(associnfo_leader0) - 1;
-	pbuf += sizeof(associnfo_leader0) - 1;
+	wrqu.data.length = req_len;
+	wireless_send_event(priv->net_dev, IWEVASSOCREQIE, &wrqu, pb);
 
-	for (i = 0; i < le16_to_cpu(assoc_req->req_ies_size); i++)
-		pbuf += sprintf(pbuf, "%02x", *(pb + i));
-	wrqu.data.length += (le16_to_cpu(assoc_req->req_ies_size)) * 2;
-
-	memcpy(pbuf, associnfo_leader1, sizeof(associnfo_leader1) - 1);
-	wrqu.data.length += sizeof(associnfo_leader1) - 1;
-	pbuf += sizeof(associnfo_leader1) - 1;
-
-	pb += le16_to_cpu(assoc_req->req_ies_size);
-	for (i = 0; i < le16_to_cpu(assoc_resp->resp_ies_size); i++)
-		pbuf += sprintf(pbuf, "%02x", *(pb + i));
-	wrqu.data.length += (le16_to_cpu(assoc_resp->resp_ies_size)) * 2;
-
-	pbuf += sprintf(pbuf, ")");
-	wrqu.data.length += 1;
-
-	wireless_send_event(priv->net_dev, IWEVCUSTOM, &wrqu, buf);
+	memset(&wrqu, 0, sizeof(wrqu));
+	wrqu.data.length = resp_len;
+	wireless_send_event(priv->net_dev, IWEVASSOCRESPIE, &wrqu,
+			    pb + req_len);
 }
 
 static
