@@ -1835,6 +1835,11 @@ static int mxcnd_stripe_write_page(struct nand_chip *chip, const uint8_t *buf,
 
 	memcpy(host->stripe_wbuf, buf, mtd->writesize);
 
+	/* both chips ready and not write protected before programming */
+	ret = mxcnd_stripe_check_status(host, "pre-program", page);
+	if (ret)
+		return ret;
+
 	host->devtype_data->enable_hwecc(chip, true);
 	writel(NAND_CMD_SEQIN | (NAND_CMD_PAGEPROG << 8), NFC_V3_FLASH_CMD);
 	for (cs = 0; cs < STRIPE_NCS && !ret; cs++) {
@@ -1857,15 +1862,25 @@ static int mxcnd_stripe_write_page(struct nand_chip *chip, const uint8_t *buf,
 		tmp &= ~NFC_V3_CONFIG1_RBA(7);
 		writel(tmp, NFC_V3_CONFIG1);
 
-		writel(readl(NFC_V3_IPC) & ~NFC_V3_IPC_INT, NFC_V3_IPC);
+		/*
+		 * AUTO_PROG_DONE and INT stay set from the previous operation:
+		 * clear both, otherwise the wait below returns at once and the
+		 * next half overwrites address and buffer while this half is
+		 * still being transferred (the page then stayed erased).
+		 */
+		writel(readl(NFC_V3_IPC) &
+		       ~(NFC_V3_IPC_INT | NFC_V3_IPC_AUTO_PROG_DONE), NFC_V3_IPC);
 		writel(NFC_V3_LAUNCH_AUTO_PROG, NFC_V3_LAUNCH);
-		/* stock: wait for auto_prog_done before the next half */
-		ret = mxcnd_stripe_poll_ipc(host, NFC_V3_IPC_AUTO_PROG_DONE, 10000);
+		/*
+		 * stock waits for auto_prog_done before the next half; also
+		 * wait for INT (measured: ~200 us + ~170 us per half)
+		 */
+		ret = mxcnd_stripe_poll_ipc(host, NFC_V3_IPC_AUTO_PROG_DONE, 20000) ?:
+		      mxcnd_stripe_poll_ipc(host, NFC_V3_IPC_INT, 20000);
 	}
 	if (!ret)
-		ret = wait_op_done(host, true);
-	if (!ret)
 		ret = mxcnd_stripe_poll_ipc(host, NFC_V3_IPC_RB, 100000);
+
 	host->devtype_data->enable_hwecc(chip, false);
 	if (ret) {
 		dev_err(host->dev, "page striping: program %d: NFC timeout\n", page);
