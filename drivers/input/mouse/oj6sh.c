@@ -35,11 +35,15 @@
 #define OJ_INV_REVISION		0x3e
 #define OJ_INV_PRODUCT		0x3f
 
+#define OJ_WHEEL_STEP		24	/* counts per wheel notch */
+
 struct oj6sh {
 	struct spi_device *spi;
 	struct input_dev *input;
 	struct gpio_desc *shutdown;
 	struct gpio_desc *btn[2];
+	bool wheel_mode;		/* finger motion scrolls (vendor Fn key) */
+	int wheel_x, wheel_y;		/* accumulated motion in wheel mode */
 	u8 tx[2] ____cacheline_aligned;
 	u8 rx[2];
 };
@@ -96,12 +100,66 @@ static irqreturn_t oj6sh_motion_irq(int irq, void *data)
 	if ((!x && !y) || (squal <= 25 && shutter >= 600))
 		return IRQ_HANDLED;
 
+	if (READ_ONCE(oj->wheel_mode)) {
+		/*
+		 * Wheel mode: accumulate motion (the sensor is read on every
+		 * motion IRQ, so single deltas are tiny) and emit one notch per
+		 * OJ_WHEEL_STEP counts along the dominant axis.
+		 */
+		oj->wheel_x += x;
+		oj->wheel_y += y;
+		if (abs(oj->wheel_y) >= OJ_WHEEL_STEP &&
+		    abs(oj->wheel_y) >= abs(oj->wheel_x)) {
+			input_report_rel(oj->input, REL_WHEEL,
+					 oj->wheel_y < 0 ? 1 : -1);
+			input_sync(oj->input);
+			oj->wheel_x = oj->wheel_y = 0;
+		} else if (abs(oj->wheel_x) >= OJ_WHEEL_STEP) {
+			input_report_rel(oj->input, REL_HWHEEL,
+					 oj->wheel_x > 0 ? 1 : -1);
+			input_sync(oj->input);
+			oj->wheel_x = oj->wheel_y = 0;
+		}
+		return IRQ_HANDLED;
+	}
+
 	input_report_rel(oj->input, REL_X, x);
 	input_report_rel(oj->input, REL_Y, y);
 	input_sync(oj->input);
 
 	return IRQ_HANDLED;
 }
+
+static ssize_t wheel_mode_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct oj6sh *oj = spi_get_drvdata(to_spi_device(dev));
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(oj->wheel_mode));
+}
+
+static ssize_t wheel_mode_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct oj6sh *oj = spi_get_drvdata(to_spi_device(dev));
+	bool val;
+	int ret;
+
+	ret = kstrtobool(buf, &val);
+	if (ret)
+		return ret;
+	oj->wheel_x = oj->wheel_y = 0;
+	WRITE_ONCE(oj->wheel_mode, val);
+	return count;
+}
+static DEVICE_ATTR_RW(wheel_mode);
+
+static struct attribute *oj6sh_attrs[] = {
+	&dev_attr_wheel_mode.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(oj6sh);
 
 static irqreturn_t oj6sh_button_irq(int irq, void *data)
 {
@@ -202,6 +260,8 @@ static int oj6sh_probe(struct spi_device *spi)
 	oj->input->id.bustype = BUS_SPI;
 	input_set_capability(oj->input, EV_REL, REL_X);
 	input_set_capability(oj->input, EV_REL, REL_Y);
+	input_set_capability(oj->input, EV_REL, REL_WHEEL);
+	input_set_capability(oj->input, EV_REL, REL_HWHEEL);
 	for (i = 0; i < ARRAY_SIZE(oj->btn); i++)
 		input_set_capability(oj->input, EV_KEY, oj6sh_btn_code[i]);
 
@@ -255,6 +315,7 @@ static struct spi_driver oj6sh_driver = {
 	.driver = {
 		.name = "oj6sh",
 		.of_match_table = oj6sh_of_match,
+		.dev_groups = oj6sh_groups,
 	},
 	.id_table = oj6sh_id,
 	.probe = oj6sh_probe,
