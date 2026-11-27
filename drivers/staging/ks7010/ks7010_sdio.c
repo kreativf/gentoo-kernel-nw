@@ -615,8 +615,37 @@ queue_delayed_work:
 	queue_delayed_work(priv->wq, &priv->rw_dwork, 0);
 }
 
+static void trx_device_free_rx(struct ks_wlan_private *priv)
+{
+	int i;
+
+	for (i = 0; i < RX_DEVICE_BUFF_SIZE; i++) {
+		kfree(priv->rx_dev.rx_dev_buff[i].data);
+		priv->rx_dev.rx_dev_buff[i].data = NULL;
+	}
+}
+
 static int trx_device_init(struct ks_wlan_private *priv)
 {
+	int i;
+
+	/*
+	 * The rx buffers are filled by SDIO (ADMA) transfers. They must not
+	 * live inside priv: alloc_etherdev() uses kvzalloc(), so priv may be
+	 * vmalloc memory, which can't be DMA-mapped, and the buffers are not
+	 * cache-line aligned either. On the i.MX51 this corrupted random
+	 * kernel memory. kmalloc() gives DMA-safe, ARCH_DMA_MINALIGN-aligned
+	 * buffers.
+	 */
+	for (i = 0; i < RX_DEVICE_BUFF_SIZE; i++) {
+		priv->rx_dev.rx_dev_buff[i].data = kmalloc(RX_DATA_SIZE,
+							   GFP_KERNEL);
+		if (!priv->rx_dev.rx_dev_buff[i].data) {
+			trx_device_free_rx(priv);
+			return -ENOMEM;
+		}
+	}
+
 	priv->tx_dev.qhead = 0;
 	priv->tx_dev.qtail = 0;
 
@@ -645,6 +674,7 @@ static void trx_device_exit(struct ks_wlan_private *priv)
 	}
 
 	tasklet_kill(&priv->rx_bh_task);
+	trx_device_free_rx(priv);
 }
 
 static int ks7010_sdio_update_index(struct ks_wlan_private *priv, u32 index)
@@ -661,10 +691,6 @@ static int ks7010_sdio_update_index(struct ks_wlan_private *priv, u32 index)
 		goto err_free_data_buf;
 
 	ret = ks7010_sdio_write(priv, READ_INDEX_REG, data_buf, sizeof(index));
-	if (ret)
-		goto err_free_data_buf;
-
-	return 0;
 
 err_free_data_buf:
 	kfree(data_buf);
@@ -692,8 +718,6 @@ static int ks7010_sdio_data_compare(struct ks_wlan_private *priv, u32 address,
 		netdev_err(priv->net_dev, "data compare error (%d)\n", ret);
 		goto err_free_read_buf;
 	}
-
-	return 0;
 
 err_free_read_buf:
 	kfree(read_buf);
@@ -935,7 +959,7 @@ static void ks7010_sdio_init_irqs(struct sdio_func *func,
 		netdev_err(priv->net_dev, "write INT_ENABLE_REG\n");
 }
 
-static void ks7010_private_init(struct ks_wlan_private *priv,
+static int ks7010_private_init(struct ks_wlan_private *priv,
 				struct ks_sdio_card *card,
 				struct net_device *netdev)
 {
@@ -956,10 +980,13 @@ static void ks7010_private_init(struct ks_wlan_private *priv,
 	atomic_set(&priv->sleepstatus.doze_request, 0);
 	atomic_set(&priv->sleepstatus.wakeup_request, 0);
 
-	trx_device_init(priv);
+	if (trx_device_init(priv))
+		return -ENOMEM;
 	hostif_init(priv);
 	ks_wlan_net_start(netdev);
 	ks7010_init_defaults(priv);
+
+	return 0;
 }
 
 static int ks7010_sdio_probe(struct sdio_func *func,
@@ -1018,7 +1045,11 @@ static int ks7010_sdio_probe(struct sdio_func *func,
 	card->priv = priv;
 	SET_NETDEV_DEV(netdev, &card->func->dev);
 
-	ks7010_private_init(priv, card, netdev);
+	ret = ks7010_private_init(priv, card, netdev);
+	if (ret) {
+		card->priv = NULL;
+		goto err_free_netdev;
+	}
 
 	/*
 	 * The interrupt handler queues rw_dwork on priv->wq, so both must

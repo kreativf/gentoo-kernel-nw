@@ -412,7 +412,7 @@ struct tx_device {
  * @size: Size of @data.
  */
 struct rx_device_buffer {
-	unsigned char data[RX_DATA_SIZE];
+	unsigned char *data;	/* kmalloc'd: SDIO DMA target, see trx_device_init() */
 	unsigned int size;
 };
 
