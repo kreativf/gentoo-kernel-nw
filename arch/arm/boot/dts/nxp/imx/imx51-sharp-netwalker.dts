@@ -7,9 +7,10 @@
 // Pad values are the live IOMUXC values left by the stock kernel / RedBoot.
 //
 // First bring-up stage. Deliberately NOT enabled yet:
-//  - NAND writes: the internal NAND (Sharp's two-chip page striping) is only
-//    readable (mxc_nand "fsl,sharp-page-striping", read-only partitions);
-//    nand-on-flash-bbt must never be set, it would overwrite the stock BBT.
+//  - NAND writes outside the kernel partition: the internal NAND (Sharp's
+//    two-chip page striping, mxc_nand "fsl,sharp-page-striping") is
+//    writable only in the "kernel" partition; nand-on-flash-bbt must never
+//    be set, it would overwrite the stock BBT.
 //  - audio, touch key (CAP1014), optical pointer (OJ6SH),
 //    battery/charger, cpufreq voltage scaling.
 //  - GPIO1_9 (BAT_AC2 power path) is left exactly as RedBoot set it.
@@ -656,10 +657,12 @@
 /*
  * Internal NAND: 2 x Samsung K9GAG08U0M (EC D5 14, 4096+128 byte page,
  * 512 KiB block, 2 GiB) on CS0/CS1, which Sharp's driver stripes into one
- * 8192+256 byte page / 1 MiB block device of 4095 MiB. Read-only: the
- * driver refuses program/erase in this mode, and all partitions are
- * read-only as well. Partitions as on the stock kernel (mtd3 "kernel",
- * mtd4 "rfs" = ubi0, then Sharp's BBT area: blocks 4091..4094).
+ * 8192+256 byte page / 1 MiB block device of 4095 MiB. Partitions as on
+ * the stock kernel (mtd3 "kernel", mtd4 "rfs" = ubi0, then Sharp's BBT
+ * area: blocks 4091..4094). The driver programs/erases only inside
+ * fsl,sharp-striping-writable (the kernel partition, blocks 0..5, which
+ * RedBoot boots from), whatever the partition flags say; rootfs and bbt
+ * are read-only.
  */
 &nfc {
 	pinctrl-names = "default";
@@ -667,6 +670,7 @@
 	nand-bus-width = <8>;
 	nand-ecc-mode = "hw";
 	fsl,sharp-page-striping;
+	fsl,sharp-striping-writable = <0x0 0x600000>;
 	status = "okay";
 
 	partitions {
@@ -677,7 +681,6 @@
 		partition@0 {
 			label = "kernel";
 			reg = <0x0 0x600000>;
-			read-only;
 		};
 
 		partition@600000 {
