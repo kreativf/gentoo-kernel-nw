@@ -775,11 +775,14 @@ void hostif_scan_indication(struct ks_wlan_private *priv)
 	ap_info = (struct ap_info *)(priv->rxp);
 
 	if (priv->scan_ind_count) {
-		/* bssid check */
+		/*
+		 * bssid check: an AP already in the list is only updated
+		 * (from a probe response); new APs are appended below.
+		 */
 		for (i = 0; i < priv->aplist.size; i++) {
 			u8 *bssid = priv->aplist.ap[i].bssid;
 
-			if (ether_addr_equal(ap_info->bssid, bssid))
+			if (!ether_addr_equal(ap_info->bssid, bssid))
 				continue;
 
 			if (ap_info->frame_type == IEEE80211_STYPE_PROBE_RESP)
