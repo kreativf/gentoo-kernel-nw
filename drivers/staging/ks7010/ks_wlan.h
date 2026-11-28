@@ -503,6 +503,9 @@ struct ks_wlan_private {
 	struct wps_status wps;
 	u8 sleep_mode;
 
+	/* jiffies of the last EAPOL frame handed to the device */
+	unsigned long last_eapol_tx;
+
 	u8 region;
 	struct local_eeprom_sum eeprom_sum;
 	u8 eeprom_checksum;

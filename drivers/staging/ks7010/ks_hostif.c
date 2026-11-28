@@ -1149,6 +1149,9 @@ int hostif_data_request(struct ks_wlan_private *priv, struct sk_buff *skb)
 	eth_hdr = (struct ether_hdr *)&pp->data[0];
 	eth_proto = ntohs(eth_hdr->h_proto);
 
+	if (eth_proto == ETH_P_PAE)
+		priv->last_eapol_tx = jiffies;
+
 	/* for MIC FAILURE REPORT check */
 	if (eth_proto == ETH_P_PAE &&
 	    priv->wpa.mic_failure.failure > 0) {

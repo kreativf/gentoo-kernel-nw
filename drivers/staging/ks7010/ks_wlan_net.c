@@ -1532,6 +1532,30 @@ static int ks_wlan_get_auth_mode(struct net_device *dev,
 }
 
 /* set encoding token & mode (WPA)*/
+/*
+ * wpa_supplicant sends EAPOL-Key 4/4 (or 2/2) and installs the new key right
+ * after it. The frame's encryption type is chosen when it is queued, but the
+ * key command travels to the firmware separately and can take effect before
+ * the frame is on the air; the AP then never sees 4/4, repeats 3/4 and
+ * finally disassociates. Before a key with key material is installed, let
+ * the device TX queue drain and give a just-sent EAPOL frame time to leave.
+ */
+#define KS_EAPOL_SETTLE_MS	50
+#define KS_TX_DRAIN_MS		200
+
+static void ks_wlan_eapol_settle(struct ks_wlan_private *priv)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(KS_TX_DRAIN_MS);
+	unsigned long settle;
+
+	while (txq_count(priv) && time_before(jiffies, end))
+		usleep_range(2000, 4000);
+
+	settle = priv->last_eapol_tx + msecs_to_jiffies(KS_EAPOL_SETTLE_MS);
+	if (priv->last_eapol_tx && time_before(jiffies, settle))
+		msleep(jiffies_to_msecs(settle - jiffies));
+}
+
 static int ks_wlan_set_encode_ext(struct net_device *dev,
 				  struct iw_request_info *info,
 				  union iwreq_data *dwrq, char *extra)
@@ -1548,6 +1572,9 @@ static int ks_wlan_set_encode_ext(struct net_device *dev,
 
 	if (priv->sleep_mode == SLP_SLEEP)
 		return -EPERM;
+
+	if (enc->key_len && enc->alg != IW_ENCODE_ALG_NONE)
+		ks_wlan_eapol_settle(priv);
 
 	/* for SLEEP MODE */
 	if (index < 1 || index > 4)
