@@ -550,6 +550,13 @@
 	bus-width = <4>;
 	max-frequency = <25000000>;
 	no-1-8-v;
+	/*
+	 * SDMA instead of ADMA2. Under heavy I/O the root card once stopped
+	 * answering after an ADMA error (ADMA Err 0x3, card reset -110, all
+	 * I/O hung); ADMA on esdhc2 corrupted memory as well. Mask the ADMA1
+	 * and ADMA2 capability bits only, so the SDHCI core uses SDMA.
+	 */
+	sdhci-caps-mask = <0x0 0x00180000>;
 	status = "okay";
 };
 
