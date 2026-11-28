@@ -991,6 +991,17 @@ int coda_check_firmware(struct coda_dev *dev)
 	if (coda_firmware_supported(data)) {
 		v4l2_info(&dev->v4l2_dev, "Firmware version: %u.%u.%u\n",
 			  major, minor, release);
+	} else if (dev->devtype->product == CODA_HX4) {
+		/*
+		 * Older i.MX51 firmware (e.g. 15.2.1 from 2009 vendor BSPs)
+		 * accepts SEQ_INIT, but the first picture run crashed the
+		 * whole system (likely a different parameter layout, so the
+		 * VPU DMAs to wrong addresses). Only run the tested version.
+		 */
+		v4l2_err(&dev->v4l2_dev,
+			 "Unsupported firmware version: %u.%u.%u, need 1.4.50\n",
+			 major, minor, release);
+		return -EINVAL;
 	} else {
 		v4l2_warn(&dev->v4l2_dev,
 			  "Unsupported firmware version: %u.%u.%u\n",
@@ -1978,6 +1989,46 @@ static int __coda_decoder_seq_init(struct coda_ctx *ctx)
 	} else {
 		width = (val >> CODA7_PICWIDTH_OFFSET) & CODA7_PICWIDTH_MASK;
 		height = val & CODA7_PICHEIGHT_MASK;
+	}
+
+	if ((width > q_data_dst->bytesperline || height > q_data_dst->height) &&
+	    !vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx))) {
+		/*
+		 * No CAPTURE buffers allocated yet (e.g. FFmpeg's v4l2m2m
+		 * decoder sets a 0x0 capture format and reads it back with
+		 * G_FMT after STREAMON on the OUTPUT queue): adopt the
+		 * stream size instead of failing.
+		 */
+		unsigned int w = round_up(width, 16), h = round_up(height, 16);
+
+		coda_dbg(1, ctx, "capture format %dx%d -> stream size %dx%d\n",
+			 q_data_dst->width, q_data_dst->height, w, h);
+		q_data_dst->width = w;
+		q_data_dst->height = h;
+		switch (dst_fourcc) {
+		case V4L2_PIX_FMT_YUYV:
+			q_data_dst->bytesperline = w * 2;
+			q_data_dst->sizeimage = w * 2 * h;
+			break;
+		case V4L2_PIX_FMT_YUV422P:
+			q_data_dst->bytesperline = w;
+			q_data_dst->sizeimage = w * h * 2;
+			break;
+		default:
+			q_data_dst->bytesperline = w;
+			q_data_dst->sizeimage = w * h * 3 / 2;
+			break;
+		}
+		q_data_dst->rect.left = 0;
+		q_data_dst->rect.top = 0;
+		q_data_dst->rect.width = width;
+		q_data_dst->rect.height = height;
+		/* the OUTPUT (bitstream) format was left at 0x0 as well */
+		if (q_data_src->width < width || q_data_src->height < height) {
+			q_data_src->width = width;
+			q_data_src->height = height;
+			q_data_src->rect = q_data_dst->rect;
+		}
 	}
 
 	if (width > q_data_dst->bytesperline || height > q_data_dst->height) {

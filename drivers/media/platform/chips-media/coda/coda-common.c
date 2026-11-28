@@ -23,6 +23,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/videodev2.h>
 #include <linux/ratelimit.h>
@@ -585,8 +586,14 @@ static unsigned int coda_estimate_sizeimage(struct coda_ctx *ctx, u32 sizeimage,
 	 * sizes (between 1 and 16 bits per pixel). This could be
 	 * improved by better format specific worst case estimates.
 	 */
-	return round_up(clamp(sizeimage, width * height / 8,
-					 width * height * 2), PAGE_SIZE);
+	sizeimage = clamp(sizeimage, width * height / 8, width * height * 2);
+	/*
+	 * Applications like FFmpeg set the coded format to 0x0 and learn the
+	 * size from the stream; a 4 KiB bitstream buffer is then too small
+	 * for the first packets (and the decoder ring buffer, twice this
+	 * size, too small to start decoding).
+	 */
+	return round_up(max_t(u32, sizeimage, SZ_512K), PAGE_SIZE);
 }
 
 static int coda_try_fmt(struct coda_ctx *ctx, const struct coda_codec *codec,
@@ -1979,7 +1986,13 @@ static int coda_start_streaming(struct vb2_queue *q, unsigned int count)
 	struct list_head list;
 	int ret = 0;
 
-	if (count < 1)
+	/*
+	 * The BIT decoder copies OUTPUT buffers queued after STREAMON into its
+	 * bitstream ring buffer and returns them right away, so there may be
+	 * none left in the queue by the time vb2 calls start_streaming.
+	 */
+	if (count < 1 && !(q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT &&
+			   ctx->inst_type == CODA_INST_DECODER && ctx->use_bit))
 		return -EINVAL;
 
 	coda_dbg(1, ctx, "start streaming %s\n", v4l2_type_names[q->type]);
