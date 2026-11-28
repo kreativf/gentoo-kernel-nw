@@ -1999,24 +1999,37 @@ static int __coda_decoder_seq_init(struct coda_ctx *ctx)
 		 * G_FMT after STREAMON on the OUTPUT queue): adopt the
 		 * stream size instead of failing.
 		 */
-		unsigned int w = round_up(width, 16), h = round_up(height, 16);
+		unsigned int w = round_up(width, 16);
+		unsigned int bpl, h;
 
-		coda_dbg(1, ctx, "capture format %dx%d -> stream size %dx%d\n",
-			 q_data_dst->width, q_data_dst->height, w, h);
-		q_data_dst->width = w;
-		q_data_dst->height = h;
 		switch (dst_fourcc) {
 		case V4L2_PIX_FMT_YUYV:
-			q_data_dst->bytesperline = w * 2;
-			q_data_dst->sizeimage = w * 2 * h;
+			bpl = w * 2;
 			break;
 		case V4L2_PIX_FMT_YUV422P:
-			q_data_dst->bytesperline = w;
-			q_data_dst->sizeimage = w * h * 2;
+			bpl = w;
 			break;
 		default:
-			q_data_dst->bytesperline = w;
-			q_data_dst->sizeimage = w * h * 3 / 2;
+			bpl = coda_dec_capture_bpl(ctx, dst_fourcc, w, 0);
+			break;
+		}
+		h = coda_dec_capture_height(ctx, dst_fourcc, bpl,
+					    round_up(height, 16), 0);
+
+		coda_dbg(1, ctx, "capture format %dx%d -> stream size %dx%d (stride %u)\n",
+			 q_data_dst->width, q_data_dst->height, w, h, bpl);
+		q_data_dst->width = w;
+		q_data_dst->height = h;
+		q_data_dst->bytesperline = bpl;
+		switch (dst_fourcc) {
+		case V4L2_PIX_FMT_YUYV:
+			q_data_dst->sizeimage = bpl * h;
+			break;
+		case V4L2_PIX_FMT_YUV422P:
+			q_data_dst->sizeimage = bpl * h * 2;
+			break;
+		default:
+			q_data_dst->sizeimage = bpl * h * 3 / 2;
 			break;
 		}
 		q_data_dst->rect.left = 0;

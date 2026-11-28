@@ -304,6 +304,10 @@ extern int coda_debug;
 
 void coda_write(struct coda_dev *dev, u32 data, u32 reg);
 unsigned int coda_read(struct coda_dev *dev, u32 reg);
+u32 coda_dec_capture_bpl(struct coda_ctx *ctx, u32 fourcc, u32 width,
+			 unsigned int hscale);
+u32 coda_dec_capture_height(struct coda_ctx *ctx, u32 fourcc,
+			    u32 bytesperline, u32 height, unsigned int vscale);
 void coda_write_base(struct coda_ctx *ctx, struct coda_q_data *q_data,
 		     struct vb2_v4l2_buffer *buf, unsigned int reg_y);
 

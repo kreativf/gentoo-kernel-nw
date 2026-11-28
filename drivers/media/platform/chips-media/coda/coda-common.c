@@ -596,6 +596,50 @@ static unsigned int coda_estimate_sizeimage(struct coda_ctx *ctx, u32 sizeimage,
 	return round_up(max_t(u32, sizeimage, SZ_512K), PAGE_SIZE);
 }
 
+/*
+ * On i.MX51 (CodaHx4) decoded frames are usually handed to the Adreno Z430
+ * GPU as dma-bufs (zero-copy video). Its texture unit needs every plane's
+ * pitch to be a multiple of 32 texels (64 bytes for the 2-byte CbCr texels
+ * of NV12) and every plane's base address to be 4 KiB aligned. The two
+ * helpers below lay out 4:2:0 CAPTURE buffers accordingly; the visible size
+ * stays in the selection rectangle.
+ */
+static bool coda_dec_gpu_layout(struct coda_ctx *ctx, u32 fourcc)
+{
+	return ctx->dev->devtype->product == CODA_HX4 &&
+	       (fourcc == V4L2_PIX_FMT_NV12 || fourcc == V4L2_PIX_FMT_YUV420 ||
+		fourcc == V4L2_PIX_FMT_YVU420);
+}
+
+/* Line stride of a decoder CAPTURE buffer (luma plane) */
+u32 coda_dec_capture_bpl(struct coda_ctx *ctx, u32 fourcc, u32 width,
+			 unsigned int hscale)
+{
+	return round_up(width, coda_dec_gpu_layout(ctx, fourcc) ?
+			64 : 16 >> hscale);
+}
+
+/*
+ * Height of a decoder CAPTURE buffer. The decoders always write complete
+ * macroblocks, so round up to 16 lines (8 for vertically subsampled
+ * formats); for the GPU layout pad further until each chroma plane starts
+ * on a 4 KiB boundary (Cb at bytesperline * height, for planar 4:2:0 the
+ * Cr plane a quarter of that later).
+ */
+u32 coda_dec_capture_height(struct coda_ctx *ctx, u32 fourcc,
+			    u32 bytesperline, u32 height, unsigned int vscale)
+{
+	u32 align = 16 >> vscale;
+
+	if (coda_dec_gpu_layout(ctx, fourcc) && bytesperline) {
+		u32 need = fourcc == V4L2_PIX_FMT_NV12 ? SZ_4K : SZ_16K;
+
+		align = max(align, need / gcd(bytesperline, need));
+	}
+
+	return round_up(height, align);
+}
+
 static int coda_try_fmt(struct coda_ctx *ctx, const struct coda_codec *codec,
 			struct v4l2_format *f)
 {
@@ -723,8 +767,13 @@ static int coda_try_fmt_vid_cap(struct file *file, void *priv,
 
 	/* The decoders always write complete macroblocks or MCUs */
 	if (ctx->inst_type == CODA_INST_DECODER) {
-		f->fmt.pix.bytesperline = round_up(f->fmt.pix.width, 16 >> hscale);
-		f->fmt.pix.height = round_up(f->fmt.pix.height, 16 >> vscale);
+		f->fmt.pix.bytesperline = coda_dec_capture_bpl(ctx,
+					f->fmt.pix.pixelformat,
+					f->fmt.pix.width, hscale);
+		f->fmt.pix.height = coda_dec_capture_height(ctx,
+					f->fmt.pix.pixelformat,
+					f->fmt.pix.bytesperline,
+					f->fmt.pix.height, vscale);
 		if (codec->src_fourcc == V4L2_PIX_FMT_JPEG &&
 		    f->fmt.pix.pixelformat == V4L2_PIX_FMT_YUV422P) {
 			f->fmt.pix.sizeimage = f->fmt.pix.bytesperline *
@@ -2073,7 +2122,12 @@ static int coda_start_streaming(struct vb2_queue *q, unsigned int count)
 	if ((q_data_src->rect.width != q_data_dst->width &&
 	     round_up(q_data_src->rect.width, 16) != q_data_dst->width) ||
 	    (q_data_src->rect.height != q_data_dst->height &&
-	     round_up(q_data_src->rect.height, 16) != q_data_dst->height)) {
+	     round_up(q_data_src->rect.height, 16) != q_data_dst->height &&
+	     !(ctx->inst_type == CODA_INST_DECODER &&
+	       coda_dec_capture_height(ctx, q_data_dst->fourcc,
+				       q_data_dst->bytesperline,
+				       round_up(q_data_src->rect.height, 16),
+				       0) == q_data_dst->height))) {
 		v4l2_err(v4l2_dev, "can't convert %dx%d to %dx%d\n",
 			 q_data_src->rect.width, q_data_src->rect.height,
 			 q_data_dst->width, q_data_dst->height);
