@@ -548,7 +548,12 @@
 	pinctrl-0 = <&pinctrl_esdhc1>;
 	cd-gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;	/* pin reads 0 with a card inserted */
 	bus-width = <4>;
-	max-frequency = <25000000>;
+	/*
+	 * Sharp's kernel capped the bus at 25 MHz. 50 MHz (actual 41.56 MHz
+	 * from the divider) passed checksum + stress tests on a Samsung
+	 * SDXC card: sequential reads 9.7 -> 15.7 MB/s, cold execs -39 %.
+	 */
+	max-frequency = <50000000>;
 	no-1-8-v;
 	/*
 	 * SDMA instead of ADMA2. Under heavy I/O the root card once stopped
