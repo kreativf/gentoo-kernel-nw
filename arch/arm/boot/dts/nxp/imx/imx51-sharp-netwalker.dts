@@ -400,6 +400,7 @@
 		interrupts = <8 IRQ_TYPE_LEVEL_HIGH>;
 		fsl,mc13xxx-uses-adc;
 		fsl,mc13xxx-uses-rtc;
+		fsl,mc13xxx-uses-touch;		/* 5" resistive panel */
 		/*
 		 * Power-off as in Sharp's kernel (mx51_erdos.c mxc_power_off):
 		 * BAT_AC2 (GPIO1_9) low = DC input power path (done by the
