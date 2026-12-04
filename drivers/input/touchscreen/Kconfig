@@ -997,11 +997,11 @@ config TOUCHSCREEN_MX25
 	  module will be called fsl-imx25-tcq.
 
 config TOUCHSCREEN_MC13783
-	tristate "Freescale MC13783 touchscreen input driver"
+	tristate "Freescale MC13783/MC13892 touchscreen input driver"
 	depends on MFD_MC13XXX
 	help
-	  Say Y here if you have an Freescale MC13783 PMIC on your
-	  board and want to use its touchscreen
+	  Say Y here if you have an Freescale MC13783 or MC13892 PMIC on
+	  your board and want to use its touchscreen
 
 	  If unsure, say N.
 

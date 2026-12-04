@@ -300,8 +300,16 @@ int mc13xxx_adc_do_conversion(struct mc13xxx *mc13xxx, unsigned int mode,
 
 	switch (mode) {
 	case MC13XXX_ADC_MODE_TS:
-		adc0 |= MC13XXX_ADC0_ADREFEN | MC13XXX_ADC0_TSMOD0 |
-			MC13XXX_ADC0_TSMOD1;
+		/*
+		 * MC13892: Freescale's/Sharp's pmic_adc.c samples the panel
+		 * with TSMOD = 2 (ADC0 0x032400 while the pen stays down);
+		 * the MC13783 uses TSMOD = 3.
+		 */
+		if (mc13xxx->variant == &mc13xxx_variant_mc13892)
+			adc0 |= MC13XXX_ADC0_ADREFEN | MC13XXX_ADC0_TSMOD1;
+		else
+			adc0 |= MC13XXX_ADC0_ADREFEN | MC13XXX_ADC0_TSMOD0 |
+				MC13XXX_ADC0_TSMOD1;
 		adc1 |= 4 << MC13XXX_ADC1_CHAN1_SHIFT;
 		break;
 
@@ -357,9 +365,17 @@ int mc13xxx_adc_do_conversion(struct mc13xxx *mc13xxx, unsigned int mode,
 				break;
 		}
 
-	if (mode == MC13XXX_ADC_MODE_TS)
-		/* restore TSMOD */
+	if (mode == MC13XXX_ADC_MODE_TS) {
+		/*
+		 * MC13783: restore TSMOD. MC13892: leave the touch screen
+		 * inactive (TSMOD = 0) as Freescale's driver does, so no pen
+		 * interrupt fires while the pen is held down; the touchscreen
+		 * driver re-arms TSMOD itself once the pen is lifted.
+		 */
+		if (mc13xxx->variant == &mc13xxx_variant_mc13892)
+			old_adc0 &= ~MC13XXX_ADC0_TSMOD_MASK;
 		mc13xxx_reg_write(mc13xxx, MC13XXX_ADC0, old_adc0);
+	}
 
 	mc13xxx->adcflags &= ~MC13XXX_ADC_WORKING;
 out:
