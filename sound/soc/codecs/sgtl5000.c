@@ -8,6 +8,7 @@
 #include <linux/moduleparam.h>
 #include <linux/init.h>
 #include <linux/delay.h>
+#include <linux/ktime.h>
 #include <linux/slab.h>
 #include <linux/pm.h>
 #include <linux/i2c.h>
@@ -146,6 +147,7 @@ struct sgtl5000_priv {
 	int num_supplies;
 	struct regmap *regmap;
 	struct clk *mclk;
+	bool mclk_on;	/* SYS_MCLK gated off in BIAS_OFF (system suspend) */
 	int revision;
 	u8 micbias_resistor;
 	u8 micbias_voltage;
@@ -889,6 +891,66 @@ static int sgtl5000_set_dai_sysclk(struct snd_soc_dai *codec_dai,
  * and above.
  * 3. usage of sys_mclk is preferred over pll to save power.
  */
+/*
+ * NetWalker debug: dump the codec's hardware registers (cache bypassed).
+ * Decides after one suspend cycle whether the codec lost power (POR values:
+ * ANA_POWER 7060, LINREG 0000, PLL 5000, CLK_TOP 0000) or kept its state.
+ */
+static void sgtl5000_hwdump(struct sgtl5000_priv *sgtl, struct device *dev,
+			    const char *tag)
+{
+	static const unsigned int regs[] = {
+		SGTL5000_CHIP_ID, SGTL5000_CHIP_DIG_POWER,
+		SGTL5000_CHIP_CLK_CTRL, SGTL5000_CHIP_LINREG_CTRL,
+		SGTL5000_CHIP_REF_CTRL, SGTL5000_CHIP_ANA_POWER,
+		SGTL5000_CHIP_PLL_CTRL, SGTL5000_CHIP_CLK_TOP_CTRL,
+		SGTL5000_CHIP_ANA_STATUS,
+	};
+	unsigned int v[ARRAY_SIZE(regs)];
+	int i, ret = 0;
+
+	regcache_cache_bypass(sgtl->regmap, true);
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = regmap_read(sgtl->regmap, regs[i], &v[i]);
+		if (ret)
+			break;
+	}
+	regcache_cache_bypass(sgtl->regmap, false);
+	if (ret) {
+		dev_warn(dev, "hw %s: read 0x%02x failed %d\n", tag, regs[i], ret);
+		return;
+	}
+	dev_dbg(dev, "hw %s: id %04x dig %04x clk %04x linreg %04x ref %04x ana %04x pll %04x top %04x stat %04x\n",
+		 tag, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]);
+}
+
+/*
+ * The SGTL5000 core, I2C slave included, runs from the clock CLK_CTRL
+ * selects. Selecting a PLL that does not run stops the I2C slave in the
+ * middle of the transfer: NACK, then SDA held low (i2c-imx -EAGAIN) until
+ * the codec loses power. So never set MCLK_FREQ = PLL before the PLL
+ * reports lock (CHIP_ANA_STATUS.PLL_IS_LOCKED).
+ */
+static int sgtl5000_wait_pll_lock(struct snd_soc_component *component,
+				  const char *tag)
+{
+	struct sgtl5000_priv *sgtl = snd_soc_component_get_drvdata(component);
+	unsigned int stat = 0;
+	ktime_t t0 = ktime_get();
+	int ret;
+
+	ret = regmap_read_poll_timeout(sgtl->regmap, SGTL5000_CHIP_ANA_STATUS,
+				       stat, stat & SGTL5000_PLL_LOCKED,
+				       500, 50000);
+	if (ret)
+		dev_warn(component->dev, "%s: PLL not locked after %lld us (ANA_STATUS %04x, ret %d)\n",
+			 tag, ktime_us_delta(ktime_get(), t0), stat, ret);
+	else
+		dev_dbg(component->dev, "%s: PLL locked after %lld us\n",
+			tag, ktime_us_delta(ktime_get(), t0));
+	return ret;
+}
+
 static int sgtl5000_set_clock(struct snd_soc_component *component, int frame_rate)
 {
 	struct sgtl5000_priv *sgtl5000 = snd_soc_component_get_drvdata(component);
@@ -1026,6 +1088,8 @@ static int sgtl5000_set_clock(struct snd_soc_component *component, int frame_rat
 			SGTL5000_PLL_POWERUP | SGTL5000_VCOAMP_POWERUP);
 
 		/* if using pll, clk_ctrl must be set after pll power up */
+		if (sgtl5000_wait_pll_lock(component, "hw_params"))
+			return -EIO;	/* keep SYS_MCLK from MCLK: codec stays alive */
 		snd_soc_component_write(component, SGTL5000_CHIP_CLK_CTRL, clk_ctl);
 	} else {
 		/* otherwise, clk_ctrl must be set before pll power down */
@@ -1122,6 +1186,132 @@ static int sgtl5000_pcm_hw_params(struct snd_pcm_substream *substream,
  * stop:
  * on --> prepare --> standby
  */
+/*
+ * Coming back from BIAS_OFF with SYS_MCLK gated (system suspend; in deep
+ * suspend the codec may have lost VDDA/VDDIO and reset). Redo what probe +
+ * the first hw_params do, which is the only path that ever worked after a
+ * deep suspend (driver rebind): codec clocked straight from MCLK, VDDD LDO,
+ * charge pump and reference bias up step by step (datasheet "Chip Powerup"
+ * order, AN3663 2.2.1.1), registers restored with the PLL still off and
+ * CLK_CTRL still on MCLK, and only then PLL up -> lock -> CLK_CTRL = PLL.
+ *
+ * Earlier variants let regcache_sync() switch CLK_CTRL to the PLL inside a
+ * multi-register write while the PLL was off (stock mainline), unconfigured
+ * or powered without REFTOP (the BIAS_OFF branch clears REFTOP in the
+ * cache), and the codec died on I2C exactly at that write.
+ */
+#define SGTL5000_PLL_BITS	(SGTL5000_PLL_POWERUP | SGTL5000_VCOAMP_POWERUP)
+#define SGTL5000_OUT_BITS	(SGTL5000_VAG_POWERUP | SGTL5000_HP_POWERUP | \
+				 SGTL5000_DAC_POWERUP | SGTL5000_ADC_POWERUP | \
+				 SGTL5000_CAPLESS_HP_POWERUP | \
+				 SGTL5000_LINE_OUT_POWERUP)
+
+static int sgtl5000_resume_init(struct snd_soc_component *component)
+{
+	struct sgtl5000_priv *sgtl = snd_soc_component_get_drvdata(component);
+	struct regmap *map = sgtl->regmap;
+	struct device *dev = component->dev;
+	unsigned int clk_ctl, ana, linreg, top, ref, lo, id, base;
+	int ret, try;
+
+	/* cached (wanted) values */
+	regmap_read(map, SGTL5000_CHIP_CLK_CTRL, &clk_ctl);
+	regmap_read(map, SGTL5000_CHIP_ANA_POWER, &ana);
+	regmap_read(map, SGTL5000_CHIP_LINREG_CTRL, &linreg);
+	regmap_read(map, SGTL5000_CHIP_CLK_TOP_CTRL, &top);
+	regmap_read(map, SGTL5000_CHIP_REF_CTRL, &ref);
+	regmap_read(map, SGTL5000_CHIP_LINE_OUT_CTRL, &lo);
+	dev_dbg(dev, "resume: cache clk %04x ana %04x linreg %04x top %04x ref %04x lo %04x\n",
+		 clk_ctl, ana, linreg, top, ref, lo);
+
+	/* is the codec there at all? (CHIP_ID is volatile: hardware read) */
+	for (try = 0; try < 3; try++) {
+		ret = regmap_read(map, SGTL5000_CHIP_ID, &id);
+		if (!ret)
+			break;
+		dev_warn(dev, "resume: CHIP_ID read %d failed: %d\n", try, ret);
+		msleep(20);
+	}
+	if (ret)
+		return ret;
+	sgtl5000_hwdump(sgtl, dev, "resume, before writes");
+
+	/* hardware only: the cache keeps the wanted values for the sync */
+	regcache_cache_bypass(map, true);
+	ret = regmap_write(map, SGTL5000_CHIP_CLK_CTRL,
+			   SGTL5000_CHIP_CLK_CTRL_DEFAULT);
+	if (!ret)
+		ret = regmap_write(map, SGTL5000_CHIP_ANA_CTRL,
+				   SGTL5000_CHIP_ANA_CTRL_DEFAULT);
+	if (!ret)	/* VDDD level, then the primary VDDD LDO */
+		ret = regmap_write(map, SGTL5000_CHIP_LINREG_CTRL, linreg);
+	if (!ret)
+		ret = regmap_write(map, SGTL5000_CHIP_ANA_POWER,
+				   SGTL5000_ANA_POWER_DEFAULT |
+				   SGTL5000_LINEREG_D_POWERUP);
+	usleep_range(1000, 2000);
+	if (!ret)	/* charge pump oscillator before the charge pump */
+		ret = regmap_write(map, SGTL5000_CHIP_CLK_TOP_CTRL, top);
+	base = (ana & ~(SGTL5000_PLL_BITS | SGTL5000_OUT_BITS)) |
+	       SGTL5000_REFTOP_POWERUP;
+	if (!ret)
+		ret = regmap_write(map, SGTL5000_CHIP_ANA_POWER, base);
+	msleep(10);
+	if (!ret)
+		ret = regmap_write(map, SGTL5000_CHIP_REF_CTRL, ref);
+	if (!ret)
+		ret = regmap_write(map, SGTL5000_CHIP_LINE_OUT_CTRL, lo);
+	regcache_cache_bypass(map, false);
+	sgtl5000_hwdump(sgtl, dev, ret ? "resume, power-up FAILED" :
+					 "resume, after power-up");
+	if (ret)
+		return ret;
+
+	/*
+	 * Restore everything else with SYS_MCLK still taken straight from
+	 * MCLK and the PLL off: put those two into the cache for the sync.
+	 */
+	regcache_cache_only(map, true);
+	regmap_write(map, SGTL5000_CHIP_CLK_CTRL,
+		     (clk_ctl & ~SGTL5000_MCLK_FREQ_MASK) |
+		     (SGTL5000_MCLK_FREQ_256FS << SGTL5000_MCLK_FREQ_SHIFT));
+	regmap_write(map, SGTL5000_CHIP_ANA_POWER,
+		     (ana & ~SGTL5000_PLL_BITS) | SGTL5000_REFTOP_POWERUP);
+	regcache_cache_only(map, false);
+	ret = regcache_sync(map);
+	/*
+	 * ADCDAC_CTRL is volatile, so the sync skips it: after the power loss
+	 * the DAC is muted again. Set it as the component probe does.
+	 */
+	if (!ret)
+		ret = regmap_write(map, SGTL5000_CHIP_ADCDAC_CTRL,
+				   SGTL5000_DAC_VOL_RAMP_EN);
+	sgtl5000_hwdump(sgtl, dev, ret ? "resume, sync FAILED" :
+					 "resume, after sync");
+	if (ret)
+		return ret;
+
+	/* PLL as in sgtl5000_set_clock(): dividers are set, power up, lock */
+	if ((clk_ctl & SGTL5000_MCLK_FREQ_MASK) ==
+	    (SGTL5000_MCLK_FREQ_PLL << SGTL5000_MCLK_FREQ_SHIFT)) {
+		ret = regmap_update_bits(map, SGTL5000_CHIP_ANA_POWER,
+					 SGTL5000_PLL_BITS, SGTL5000_PLL_BITS);
+		if (!ret)
+			ret = sgtl5000_wait_pll_lock(component, "resume");
+		if (!ret)
+			ret = regmap_write(map, SGTL5000_CHIP_CLK_CTRL, clk_ctl);
+		/*
+		 * Not locked: leave CLK_CTRL on MCLK so the codec stays on the
+		 * bus; the next hw_params retries the PLL. Not fatal here.
+		 */
+		sgtl5000_hwdump(sgtl, dev, ret ? "resume, PLL FAILED" :
+						 "resume, done");
+	} else {
+		sgtl5000_hwdump(sgtl, dev, "resume, done (no PLL)");
+	}
+	return 0;
+}
+
 static int sgtl5000_set_bias_level(struct snd_soc_component *component,
 				   enum snd_soc_bias_level level)
 {
@@ -1132,6 +1322,21 @@ static int sgtl5000_set_bias_level(struct snd_soc_component *component,
 	case SND_SOC_BIAS_ON:
 	case SND_SOC_BIAS_PREPARE:
 	case SND_SOC_BIAS_STANDBY:
+		if (!sgtl->mclk_on) {
+			ret = clk_prepare_enable(sgtl->mclk);
+			if (ret)
+				return ret;
+			sgtl->mclk_on = true;
+			/* 8 SYS_MCLKs before I2C; extra margin for the gate */
+			usleep_range(100, 200);
+			regcache_cache_only(sgtl->regmap, false);
+			ret = sgtl5000_resume_init(component);
+			if (ret) {
+				dev_err(component->dev, "resume init failed: %d\n", ret);
+				regcache_cache_only(sgtl->regmap, true);
+				return ret;
+			}
+		}
 		regcache_cache_only(sgtl->regmap, false);
 		ret = regcache_sync(sgtl->regmap);
 		if (ret) {
@@ -1144,9 +1349,41 @@ static int sgtl5000_set_bias_level(struct snd_soc_component *component,
 				    SGTL5000_REFTOP_POWERUP);
 		break;
 	case SND_SOC_BIAS_OFF:
+		if (sgtl->mclk_on) {
+			/*
+			 * Quiesce the codec before SYS_MCLK stops, as
+			 * sgtl5000_i2c_shutdown() does: system clock straight
+			 * from MCLK (not the PLL), digital and analog blocks
+			 * at their reset state. Hardware only; the cache keeps
+			 * the settings and is synced again on the way up.
+			 */
+			regcache_cache_bypass(sgtl->regmap, true);
+			regmap_write(sgtl->regmap, SGTL5000_CHIP_CLK_CTRL,
+				     SGTL5000_CHIP_CLK_CTRL_DEFAULT);
+			regmap_write(sgtl->regmap, SGTL5000_CHIP_DIG_POWER,
+				     SGTL5000_DIG_POWER_DEFAULT);
+			regmap_write(sgtl->regmap, SGTL5000_CHIP_ANA_POWER,
+				     SGTL5000_ANA_POWER_DEFAULT);
+			regcache_cache_bypass(sgtl->regmap, false);
+			sgtl5000_hwdump(sgtl, component->dev, "suspend, quiesced");
+			regcache_mark_dirty(sgtl->regmap);
+		}
 		regcache_cache_only(sgtl->regmap, true);
 		snd_soc_component_update_bits(component, SGTL5000_CHIP_ANA_POWER,
 				    SGTL5000_REFTOP_POWERUP, 0);
+		/*
+		 * NetWalker (PC-Z1): stop SYS_MCLK while the codec is off. In
+		 * deep suspend the MC13892 standby settings switch the codec's
+		 * VDDA (VDIG) and VDDIO (VVIDEO) off; a 26 MHz clock still
+		 * driven into the unpowered codec back-powers it through the
+		 * MCLK input and leaves it wedged (I2C dead until power-off).
+		 * Sharp's kernel never clocks an idle codec (audio_clk_en_b)
+		 * and stops the 26 MHz oscillator in suspend.
+		 */
+		if (sgtl->mclk_on) {
+			clk_disable_unprepare(sgtl->mclk);
+			sgtl->mclk_on = false;
+		}
 		break;
 	}
 
@@ -1548,6 +1785,12 @@ static const struct regmap_config sgtl5000_regmap = {
 	.readable_reg = sgtl5000_readable,
 
 	.cache_type = REGCACHE_RBTREE,
+	/*
+	 * One register per I2C transfer, as Sharp's driver does: a CLK_CTRL
+	 * change inside an auto-increment write switches the codec's clock in
+	 * the middle of the transfer, and errors name the exact register.
+	 */
+	.use_single_write = true,
 	.reg_defaults = sgtl5000_reg_defaults,
 	.num_reg_defaults = ARRAY_SIZE(sgtl5000_reg_defaults),
 };
@@ -1620,6 +1863,8 @@ static int sgtl5000_i2c_probe(struct i2c_client *client)
 		dev_err(&client->dev, "Error enabling clock %d\n", ret);
 		goto disable_regs;
 	}
+
+	sgtl5000->mclk_on = true;
 
 	/* Need 8 clocks before I2C accesses */
 	udelay(1);
@@ -1794,11 +2039,19 @@ static void sgtl5000_i2c_remove(struct i2c_client *client)
 {
 	struct sgtl5000_priv *sgtl5000 = i2c_get_clientdata(client);
 
+	/* The component may have left the codec in BIAS_OFF, clock gated */
+	if (!sgtl5000->mclk_on && !clk_prepare_enable(sgtl5000->mclk)) {
+		sgtl5000->mclk_on = true;
+		udelay(1);
+	}
+	regcache_cache_only(sgtl5000->regmap, false);
+
 	regmap_write(sgtl5000->regmap, SGTL5000_CHIP_CLK_CTRL, SGTL5000_CHIP_CLK_CTRL_DEFAULT);
 	regmap_write(sgtl5000->regmap, SGTL5000_CHIP_DIG_POWER, SGTL5000_DIG_POWER_DEFAULT);
 	regmap_write(sgtl5000->regmap, SGTL5000_CHIP_ANA_POWER, SGTL5000_ANA_POWER_DEFAULT);
 
-	clk_disable_unprepare(sgtl5000->mclk);
+	if (sgtl5000->mclk_on)
+		clk_disable_unprepare(sgtl5000->mclk);
 	regulator_bulk_disable(sgtl5000->num_supplies, sgtl5000->supplies);
 	regulator_bulk_free(sgtl5000->num_supplies, sgtl5000->supplies);
 }

@@ -21,7 +21,7 @@ All work is on the **`netwalker`** branch. The first commit is the unchanged gen
 | SD card | works | ESDHC1, card-detect active low. Uses SDMA rather than ADMA2 (ADMA errors hung the card). 50 MHz (41.56 MHz actual), about 15.7 MB/s |
 | Wi-Fi | works | KS7010 SDIO on ESDHC2: staging driver re-added from v6.11 with about 12 fixes. WPA2 works. **PIO only** (ADMA on esdhc2 corrupts memory), about 4.5 MB/s |
 | Bluetooth | works | ST Micro HCI on UART3 (no SDMA), rfkill-gpio. Needs `hciattach` from user space |
-| Audio | works | SGTL5000 via simple-audio-card, speaker amp, headphone detect. Sound stops after deep suspend, see [Known issues](#known-issues) |
+| Audio | works | SGTL5000 via simple-audio-card, speaker amp, headphone detect. Survives deep suspend: the codec loses power there and is re-initialised on resume |
 | USB | works | both ports. Port 2 = ULPI PHY + USB2514 hub; it needs an unbind and rebind across suspend |
 | Battery / charger | works | `drivers/power/supply/netwalker_battery.c`: MC13892 ADC + bq24105 STAT, BAT_AC2 power path |
 | Power-off | works | via the MC13892 power gates, as in Sharp's kernel |
@@ -95,7 +95,6 @@ RedBoot needs an appended DTB.
 
 ## Known issues
 
-- **Sound stops after deep suspend.** After `mem` (deep) suspend, the SGTL5000 doesn't answer on I2C until the next full power-off (`Unable to sync registers`). The likely cause: in deep suspend the MC13892 goes to standby, and the bootloader's PMIC settings switch the codec supplies off there (VDIG, VVIDEO). s2idle isn't affected.
 - **Don't change the I2C2 SCL pad.** It must stay push-pull (`0x40000001`): there's no pull-up on the board.
 - **Wi-Fi is PIO only.** ADMA on esdhc2 corrupts memory.
 - **NEON is broken on this silicon.** The NetWalker has i.MX51 rev 2.0 (Cortex-A8 r2p1), and NEON code can hang the CPU. Mainline's `mx51_neon_fixup` hides HWCAP_NEON, so leave it in. ASEDIS isn't implemented, so a program that uses NEON without checking HWCAP still runs and can hit the defect.
@@ -105,6 +104,7 @@ RedBoot needs an appended DTB.
 
 - **Board:** device tree, power latch, cpufreq with voltage scaling, ramoops region, audio, Bluetooth, NAND partitions, SD speed and SDMA, touchscreen.
 - **Input:** CAP1014 touch keys, OJ6SH optical joystick (with wheel mode), MC13892 touchscreen.
+- **Audio:** SGTL5000 deep-suspend support: MCLK gated in suspend, probe-style re-init on resume, PLL selected only after lock.
 - **MFD / power:** MC13892 power-off through the PMIC power gates, ADC input buffer, battery and charger driver.
 - **MTD:** Sharp page striping in `mxc_nand` (read, then program/erase inside the DT window), fix for a program-completion race.
 - **Wi-Fi:** KS7010 re-added from v6.11. Fixes for probe races, DMA-safe rx buffers, queue accounting, scan and IE reporting, BSS requests, EAPOL ordering, and suspend.
