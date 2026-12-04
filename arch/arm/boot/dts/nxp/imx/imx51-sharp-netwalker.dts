@@ -672,9 +672,11 @@
  * 8192+256 byte page / 1 MiB block device of 4095 MiB. Partitions as on
  * the stock kernel (mtd3 "kernel", mtd4 "rfs" = ubi0, then Sharp's BBT
  * area: blocks 4091..4094). The driver programs/erases only inside
- * fsl,sharp-striping-writable (the kernel partition, blocks 0..5, which
- * RedBoot boots from), whatever the partition flags say; rootfs and bbt
- * are read-only.
+ * fsl,sharp-striping-writable, whatever the partition flags say: the
+ * kernel partition (blocks 0..5, which RedBoot boots from) and the former
+ * stock rootfs (blocks 6..4090, now the bootstrap install images written
+ * by nw-snapshot). The bbt partition stays read-only, and the driver
+ * refuses blocks >= 4091 and blocks Sharp's BBT marks bad in any case.
  */
 &nfc {
 	pinctrl-names = "default";
@@ -682,7 +684,7 @@
 	nand-bus-width = <8>;
 	nand-ecc-mode = "hw";
 	fsl,sharp-page-striping;
-	fsl,sharp-striping-writable = <0x0 0x600000>;
+	fsl,sharp-striping-writable = <0x0 0xffb00000>;
 	status = "okay";
 
 	partitions {
@@ -698,7 +700,6 @@
 		partition@600000 {
 			label = "rootfs";
 			reg = <0x600000 0xff500000>;
-			read-only;
 		};
 
 		partition@ffb00000 {
